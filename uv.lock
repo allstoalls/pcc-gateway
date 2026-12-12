@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.15.*"
 
 [[package]]
@@ -84,7 +84,7 @@ wheels = [
 
 [[package]]
 name = "python-cc"
-version = "0.1.7"
+version = "0.1.8"
 source = { editable = "../pcc" }
 
 [package.metadata]
@@ -95,8 +95,6 @@ provides-extras = ["mlx"]
 dev = [
     { name = "black", specifier = ">=26.3.1" },
     { name = "click" },
-    { name = "llvmlite", specifier = "==0.47.0" },
     { name = "pytest", specifier = ">=9.0.2" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
 ]
-llvm-reference = [{ name = "llvmlite", specifier = "==0.47.0" }]
