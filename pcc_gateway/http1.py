@@ -110,23 +110,19 @@ def _contains_bad_value_byte(data: bytes) -> bool:
     return False
 
 
-def _find_double_crlf(data: bytearray) -> int:
-    index = 0
+def _find_double_crlf(data: bytearray, start: int = 0) -> int:
+    index = start
     limit = len(data) - 3
     while index < limit:
-        if (
-            data[index] == 13
-            and data[index + 1] == 10
-            and data[index + 2] == 13
-            and data[index + 3] == 10
-        ):
+        if (data[index] == 13 and data[index + 1] == 10
+                and data[index + 2] == 13 and data[index + 3] == 10):
             return index
         index += 1
     return -1
 
 
-def _find_crlf(data: bytearray) -> int:
-    index = 0
+def _find_crlf(data: bytearray, start: int = 0) -> int:
+    index = start
     while index + 1 < len(data):
         if data[index] == 13 and data[index + 1] == 10:
             return index
@@ -249,20 +245,14 @@ def _parse_chunk_size_line(line: bytes) -> int:
 
 
 def _latin1_text(data: bytes) -> str:
-    characters: list[str] = []
-    for value in data:
-        characters.append(chr(value))
-    return "".join(characters)
+    return data.decode("latin-1")
 
 
 def _latin1_bytes(text: str) -> bytes:
-    output = bytearray(b"")
-    for character in text:
-        value = ord(character)
-        if value > 255:
-            raise Http1Error(500, "bad-header", "header value is outside Latin-1")
-        output.append(value)
-    return bytes(output)
+    try:
+        return text.encode("latin-1")
+    except UnicodeEncodeError:
+        raise Http1Error(500, "bad-header", "header value is outside Latin-1") from None
 
 
 def _parse_headers(lines: list[bytes], max_count: int):
@@ -294,6 +284,23 @@ def _parse_headers(lines: list[bytes], max_count: int):
     return headers, names
 
 
+def _bounded_content_length(decimal: str, limit: int) -> int:
+    """Convert validated decimal digits, returning -1 above the body limit.
+
+    Check before multiplying so the protocol does not depend on host integer
+    conversion limits or overflow native integers. Leading zeros are valid.
+    """
+    value = 0
+    quotient = limit // 10
+    remainder = limit % 10
+    for character in decimal:
+        digit = ord(character) - 48
+        if value > quotient or (value == quotient and digit > remainder):
+            return -1
+        value = value * 10 + digit
+    return value
+
+
 class Http1ServerCodec:
     """Incremental request decoder with explicit framing and memory bounds."""
 
@@ -316,12 +323,16 @@ class Http1ServerCodec:
         self.state = "HEAD"
         self.remaining = 0
         self.body_received = 0
+        self._separator_scan_from = 0
+        self._request_line_seen = False
         self.closed = False
 
     def _reset_message(self) -> None:
         self.state = "HEAD"
         self.remaining = 0
         self.body_received = 0
+        # Each successful delimiter consumption retires its scan position.
+        # A complete message therefore needs no repeated scan-state stores.
 
     def _parse_head(self, block: bytes):
         lines: list[bytes] = block.split(b"\r\n")
@@ -370,8 +381,8 @@ class Http1ServerCodec:
             for char in raw_length:
                 if char < "0" or char > "9":
                     raise Http1Error(400, "bad-content-length", "non-decimal Content-Length")
-            content_length = int(raw_length)
-            if content_length > self.max_body_bytes:
+            content_length = _bounded_content_length(raw_length, self.max_body_bytes)
+            if content_length < 0:
                 raise Http1Error(413, "body-too-large", "request body limit exceeded")
 
         chunked = False
@@ -444,6 +455,32 @@ class Http1ServerCodec:
                     event.release()
             raise
 
+    def _scan_incomplete_head(self, first: bool) -> bool:
+        """Advance only an incomplete head; complete heads allocate no scan roots."""
+        if first:
+            self._separator_scan_from = 0
+            self._request_line_seen = False
+        else:
+            marker = _find_double_crlf(self.buffer, self._separator_scan_from)
+            if marker >= 0:
+                # One final full scan in HEAD keeps the complete-input path
+                # unchanged and total fragmented scanning linear.
+                self._separator_scan_from = 0
+                self._request_line_seen = False
+                self.state = "HEAD"
+                return True
+        if len(self.buffer) > self.max_header_bytes:
+            raise Http1Error(431, "headers-too-large", "header byte limit exceeded")
+        if not self._request_line_seen:
+            line_end = _find_crlf(self.buffer, self._separator_scan_from)
+            if line_end >= 0:
+                self._request_line_seen = True
+            elif len(self.buffer) > self.max_request_line:
+                raise Http1Error(414, "request-line-too-long", "request line limit exceeded")
+        self._separator_scan_from = max(0, len(self.buffer) - 3)
+        self.state = "HEAD_PARTIAL"
+        return False
+
     def _feed_pending(self, data: bytes, max_messages: int, events):
         if max_messages < 0:
             raise ValueError("max_messages must be non-negative")
@@ -455,11 +492,9 @@ class Http1ServerCodec:
             if self.state == "HEAD":
                 marker = _find_double_crlf(self.buffer)
                 if marker < 0:
-                    if len(self.buffer) > self.max_header_bytes:
-                        raise Http1Error(431, "headers-too-large", "header byte limit exceeded")
-                    line_end = _find_crlf(self.buffer)
-                    if line_end < 0 and len(self.buffer) > self.max_request_line:
-                        raise Http1Error(414, "request-line-too-long", "request line limit exceeded")
+                    if len(self.buffer) == 0:
+                        break
+                    self._scan_incomplete_head(True)
                     break
                 if marker + 4 > self.max_header_bytes:
                     raise Http1Error(431, "headers-too-large", "header byte limit exceeded")
@@ -473,6 +508,11 @@ class Http1ServerCodec:
                     if max_messages > 0 and completed_messages >= max_messages:
                         break
                     continue
+
+            elif self.state == "HEAD_PARTIAL":
+                if self._scan_incomplete_head(False):
+                    continue
+                break
 
             elif self.state == "FIXED_BODY":
                 if len(self.buffer) == 0:
@@ -496,15 +536,17 @@ class Http1ServerCodec:
                 break
 
             elif self.state == "CHUNK_SIZE":
-                marker = _find_crlf(self.buffer)
+                marker = _find_crlf(self.buffer, self._separator_scan_from)
                 if marker < 0:
                     if len(self.buffer) > 128:
                         raise Http1Error(400, "chunk-line-too-long", "chunk-size line limit exceeded")
+                    self._separator_scan_from = max(0, len(self.buffer) - 1)
                     break
                 if marker > 128:
                     raise Http1Error(400, "chunk-line-too-long", "chunk-size line limit exceeded")
                 raw_line = bytes(self.buffer[:marker])
                 del self.buffer[:marker + 2]
+                self._separator_scan_from = 0
                 size = _parse_chunk_size_line(raw_line)
                 if size > self.max_chunk_bytes:
                     raise Http1Error(413, "chunk-too-large", "chunk size limit exceeded")
@@ -537,10 +579,11 @@ class Http1ServerCodec:
                     if max_messages > 0 and completed_messages >= max_messages:
                         break
                     continue
-                marker = _find_double_crlf(self.buffer)
+                marker = _find_double_crlf(self.buffer, self._separator_scan_from)
                 if marker < 0:
                     if len(self.buffer) > self.max_header_bytes:
                         raise Http1Error(431, "trailers-too-large", "trailer byte limit exceeded")
+                    self._separator_scan_from = max(0, len(self.buffer) - 3)
                     break
                 if marker + 4 > self.max_header_bytes:
                     raise Http1Error(
@@ -550,6 +593,7 @@ class Http1ServerCodec:
                     )
                 block = bytes(self.buffer[:marker])
                 del self.buffer[:marker + 4]
+                self._separator_scan_from = 0
                 trailers, names = _parse_headers(block.split(b"\r\n"), self.max_header_count)
                 for forbidden in ("content-length", "transfer-encoding", "host"):
                     if forbidden in names:

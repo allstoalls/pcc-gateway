@@ -15,6 +15,7 @@ from .buffer import ChannelBuffer
 from .http1 import (
     Http1Error,
     Http1ResponseEncoder,
+    _bounded_content_length,
     _contains_bad_value_byte,
     _find_crlf,
     _find_double_crlf,
@@ -141,8 +142,8 @@ class Http1UpstreamCodec:
             for character in lengths[0]:
                 if character < "0" or character > "9":
                     raise ProxyProtocolError("bad-length", "invalid upstream length")
-            content_length = int(lengths[0])
-            if content_length > self.max_body_bytes:
+            content_length = _bounded_content_length(lengths[0], self.max_body_bytes)
+            if content_length < 0:
                 raise ProxyProtocolError("body-too-large", "upstream body limit exceeded")
 
         chunked = False
@@ -478,6 +479,7 @@ class ProxyExchange:
         high_watermark: int = -1,
         max_buffered_bytes: int = 1048576,
         accounting=None,
+        downstream_keep_alive: bool = True,
     ) -> None:
         if max_buffered_bytes <= 0:
             raise ValueError("max buffered bytes must be positive")
@@ -501,6 +503,7 @@ class ProxyExchange:
         self.cancelled = False
         self.cancel_reason = ""
         self.upstream_keep_alive = False
+        self.downstream_keep_alive = downstream_keep_alive
         self.downstream_chunked = False
         self.accounting = accounting
         self.encoder = Http1ResponseEncoder()
@@ -644,6 +647,7 @@ class ProxyExchange:
                         headers,
                         content_length=length if not self.downstream_chunked else -1,
                         chunked=self.downstream_chunked,
+                        keep_alive=self.downstream_keep_alive,
                     )
                 ) or transition
             elif isinstance(event, UpstreamResponseBody):

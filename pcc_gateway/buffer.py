@@ -30,13 +30,24 @@ class BufferLimitError(RuntimeError):
 class BufferSegment:
     """One reference-counted, fixed-capacity storage owner."""
 
-    def __init__(self, capacity: int = 16384) -> None:
+    def __init__(self, capacity: int = 16384, frozen=None) -> None:
+        # ``frozen`` adopts an exact immutable ``bytes`` object as full,
+        # read-only storage: nothing can change it, so no private copy is needed.
+        if frozen is not None:
+            if type(frozen) is not bytes:
+                raise TypeError("only exact bytes can be adopted as segment storage")
+            capacity = len(frozen)
         if capacity <= 0:
             raise ValueError("buffer segment capacity must be positive")
         self.capacity = capacity
-        self.data = bytearray(b"\x00" * capacity)
+        self.frozen = frozen
         self.start = 0
-        self.end = 0
+        if frozen is None:
+            self.data = bytearray(capacity)
+            self.end = 0
+        else:
+            self.data = bytearray(b"")
+            self.end = capacity
         self.references = 1
         self.released = False
 
@@ -55,6 +66,7 @@ class BufferSegment:
         if self.references == 0:
             self.released = True
             self.data = bytearray(b"")
+            self.frozen = None
             self.start = 0
             self.end = 0
             return 1
@@ -73,6 +85,8 @@ class BufferSegment:
     def write(self, source, offset: int = 0, length: int = -1) -> int:
         if self.released:
             raise BufferReleasedError("cannot write a released segment")
+        if self.frozen is not None:
+            raise ValueError("cannot write adopted immutable segment storage")
         source_length = len(source)
         if offset < 0 or offset > source_length:
             raise ValueError("source offset is out of range")
@@ -84,10 +98,17 @@ class BufferSegment:
         available = self.writable_bytes()
         if count > available:
             count = available
-        index = 0
-        while index < count:
-            self.data[self.end + index] = source[offset + index]
-            index += 1
+        if type(source) is bytes or (
+            type(source) is bytearray and source is not self.data
+        ):
+            self.data[self.end:self.end + count] = source[offset:offset + count]
+        else:
+            # Preserve indexing hooks and forward-copy behavior when the
+            # source aliases this segment's mutable storage.
+            index = 0
+            while index < count:
+                self.data[self.end + index] = source[offset + index]
+                index += 1
         self.end += count
         return count
 
@@ -134,10 +155,22 @@ class BufferView:
             return 0
         return self.length
 
-    def to_bytes(self) -> bytes:
+    def to_bytes(self, offset: int = 0, length: int = -1) -> bytes:
         if self.released:
             raise BufferReleasedError("cannot read a released view")
-        return bytes(self.owner.data[self.start:self.start + self.length])
+        if offset < 0 or offset > self.length:
+            raise ValueError("buffer copy offset is out of range")
+        if length < 0:
+            length = self.length - offset
+        if length < 0 or offset + length > self.length:
+            raise ValueError("buffer copy length is out of range")
+        start = self.start + offset
+        frozen = self.owner.frozen
+        if frozen is not None:
+            if start == 0 and length == len(frozen):
+                return frozen
+            return frozen[start:start + length]
+        return bytes(self.owner.data[start:start + length])
 
     def slice(self, offset: int = 0, length: int = -1):
         if self.released:
@@ -207,6 +240,13 @@ class ChannelBuffer:
         source_length = len(source)
         if self.queued_bytes + source_length > self.max_bytes:
             raise BufferLimitError("channel buffer byte limit exceeded")
+        if type(source) is bytes and 0 < source_length <= self.segment_size:
+            # One immutable segment's worth: retain it instead of copying.
+            segment = BufferSegment(source_length, source)
+            self.views.append(segment.view(0, source_length))
+            segment.release()
+            self.queued_bytes += source_length
+            return self._transition_after_growth()
         offset = 0
         while offset < source_length:
             capacity = self.segment_size
@@ -253,6 +293,34 @@ class ChannelBuffer:
             local_offset = 0
         return result
 
+    def peek_bytes(self, limit: int = -1) -> bytes:
+        """Copy queued bytes without creating retained views or consuming them.
+
+        The queue owns every source view for this synchronous copy. The returned
+        immutable bytes own their storage independently of later queue changes.
+        """
+        remaining = self.queued_bytes
+        if limit >= 0 and limit < remaining:
+            remaining = limit
+        if remaining == 0:
+            return b""
+        index = self.head
+        local_offset = self.head_offset
+        first = self.views[index]
+        if remaining <= len(first) - local_offset:
+            return first.to_bytes(local_offset, remaining)
+        output = bytearray(b"")
+        while index < len(self.views) and remaining > 0:
+            view = self.views[index]
+            take = len(view) - local_offset
+            if take > remaining:
+                take = remaining
+            output.extend(view.to_bytes(local_offset, take))
+            remaining -= take
+            index += 1
+            local_offset = 0
+        return bytes(output)
+
     def consume(self, length: int) -> int:
         """Release consumed owners and return a low-watermark transition."""
         if length < 0 or length > self.queued_bytes:
@@ -278,13 +346,9 @@ class ChannelBuffer:
     def read(self, limit: int = -1) -> bytes:
         if limit < 0 or limit > self.queued_bytes:
             limit = self.queued_bytes
-        parts = self.peek_views(limit)
-        output = bytearray(b"")
-        for part in parts:
-            output.extend(part.to_bytes())
-            part.release()
+        output = self.peek_bytes(limit)
         self.consume(limit)
-        return bytes(output)
+        return output
 
     def close(self) -> int:
         if self.closed:

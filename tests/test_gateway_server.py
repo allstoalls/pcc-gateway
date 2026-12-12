@@ -618,6 +618,55 @@ def test_connection_close_request_does_not_dispatch_pipelined_followup() -> None
     _release_connection(connection, lifecycle, generation)
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_request_limit_is_announced_before_the_final_response_body(streaming):
+    def handler(request):
+        if streaming:
+            return Response.stream([b"ok"])
+        return Response.text("ok")
+
+    connection, lifecycle, generation = _connection(
+        App(routes=(get("/", handler),)),
+        GatewayConfig(max_requests_per_connection=2),
+    )
+    try:
+        for index in range(2):
+            connection.feed_data(b"GET / HTTP/1.1\r\nHost: local\r\n\r\n")
+            output = bytearray(connection.take_output())
+            while connection.pending_stream_request is not None:
+                connection._drive_streaming_response()
+                output.extend(connection.take_output())
+            assert b"HTTP/1.1 200 OK" in output
+            assert (b"connection: close\r\n" in output.lower()) == (index == 1)
+        assert connection.requests_completed == 2
+        assert connection.close_after_flush
+        assert connection.feed_data(b"GET / HTTP/1.1\r\nHost: local\r\n\r\n") == 0
+        assert connection.take_output() == b""
+    finally:
+        _release_connection(connection, lifecycle, generation)
+
+
+def test_proxy_request_limit_is_carried_to_downstream_response_headers():
+    transport = ProxyFakeTransport()
+    transport.reads = [(PCC_SOCKET_PROGRESS, b"GET /api/value HTTP/1.1\r\nHost: front\r\n\r\n")]
+    transport.upstream_reads = [(PCC_SOCKET_PROGRESS,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")]
+    group = UpstreamGroup("backend", (UpstreamEndpoint("127.0.0.1", 9000),))
+    app = App(routes=(proxy("/api/{path*}", "backend"),), upstreams=(group,))
+    connection, lifecycle, generation = _proxy_connection(
+        app, transport, GatewayConfig(max_requests_per_connection=1),
+    )
+    try:
+        connection.run()
+        assert bytes(transport.written).endswith(b"ok")
+        assert b"connection: close\r\n" in bytes(transport.written).lower()
+        assert connection.requests_completed == 1
+    finally:
+        for pool in connection.proxy_pools.values():
+            pool.close_idle()
+        _release_connection(connection, lifecycle, generation)
+
+
 def test_live_one_message_decode_preserves_first_response_before_bad_pipeline() -> None:
     calls = []
 
@@ -765,6 +814,26 @@ def test_partial_request_deadline_cancels_and_returns_408() -> None:
     connection.run()
     assert b"HTTP/1.1 408 " in bytes(transport.written)
     assert ("deadline", "request") in hooks.events
+    assert lifecycle.metrics.get("requests_active") == 0
+    generation.release()
+    lifecycle.release_connection()
+
+
+@pytest.mark.parametrize("partial", [b"GET", b"GET / HTTP/1.1\r\nHost: local\r\n"])
+def test_partial_head_scan_keeps_the_original_header_deadline(partial):
+    hooks = RecordingHooks()
+    transport = FakeTransport()
+    config = GatewayConfig(http1=Http1Limits(idle_timeout_ms=100, header_timeout_ms=5))
+    transport.reads = [
+        (PCC_SOCKET_PROGRESS, partial),
+        (PCC_SOCKET_WOULD_BLOCK, b""),
+        (PCC_SOCKET_WOULD_BLOCK, b""),
+    ]
+    app = App(routes=(get("/", lambda request: "never"),))
+    connection, lifecycle, generation = _connection(app, config, transport, hooks)
+    connection.run()
+    assert b"HTTP/1.1 408 " in bytes(transport.written)
+    assert ("deadline", "header") in hooks.events
     assert lifecycle.metrics.get("requests_active") == 0
     generation.release()
     lifecycle.release_connection()
@@ -1596,6 +1665,545 @@ def test_listener_accept_spawns_one_virtual_thread_per_connection() -> None:
     assert server._drive_drain()
     assert server.lifecycle.state == STATE_STOPPED
     app.shutdown()
+
+
+def test_accept_ready_drains_listener_before_constructing_sessions(monkeypatch) -> None:
+    transport = FakeTransport()
+    scheduler = FakeScheduler()
+    transport.accepts = [
+        (PCC_SOCKET_PROGRESS, fd, "10.0.0.8") for fd in (52, 53, 54)
+    ]
+    server = GatewayServer(App(), transport=transport, scheduler=scheduler)
+    server.start()
+    generation = server.lifecycle.current
+    constructed = []
+
+    def construct(*args, **kwargs):
+        assert transport.accepts == []
+        assert server.lifecycle.metrics.get("connections_active") == 3
+        assert generation.references == 4
+        connection = GatewayConnection(*args, **kwargs)
+        constructed.append(connection.fd)
+        return connection
+
+    monkeypatch.setattr(gateway_server_module, "GatewayConnection", construct)
+    assert server.accept_ready() == 1
+    assert constructed == [52, 53, 54]
+    assert len(server.connection_owners) == 3
+    assert server.accept_ready() == 0
+    for connection in list(server.connections):
+        connection.close("test")
+        server._connection_finished(connection)
+    assert generation.references == 1
+    assert server.lifecycle.metrics.get("connections_active") == 0
+
+
+def test_accept_ready_failure_releases_unstarted_sockets(monkeypatch) -> None:
+    transport = FakeTransport()
+    transport.accepts = [
+        (PCC_SOCKET_PROGRESS, fd, "10.0.0.8") for fd in (52, 53, 54)
+    ]
+    server = GatewayServer(App(), transport=transport, scheduler=FakeScheduler())
+    server.start()
+    generation = server.lifecycle.current
+
+    def construct(*args, **kwargs):
+        if args[1] == 53:
+            raise RuntimeError("session initialization failed")
+        return GatewayConnection(*args, **kwargs)
+
+    monkeypatch.setattr(gateway_server_module, "GatewayConnection", construct)
+    with pytest.raises(RuntimeError, match="session initialization failed"):
+        server.accept_ready()
+    assert transport.closed == [53, 54]
+    assert [connection.fd for connection in server.connections] == [52]
+    assert generation.references == 2
+    assert server.lifecycle.metrics.get("connections_active") == 1
+    connection = server.connections[0]
+    connection.close("test")
+    server._connection_finished(connection)
+    assert generation.references == 1
+    assert server.lifecycle.metrics.get("connections_active") == 0
+
+
+@pytest.mark.parametrize("entry", ["accept_once", "accept_ready"])
+@pytest.mark.parametrize("cancel_at", ["before-start", "construction", "spawn"])
+def test_accept_cancellation_releases_unclaimed_and_claimed_sockets(
+    monkeypatch, entry, cancel_at,
+) -> None:
+    transport = FakeTransport()
+    transport.accepts = [
+        (PCC_SOCKET_PROGRESS, fd, "10.0.0.8") for fd in (52, 53)
+    ]
+    scheduler = FakeScheduler()
+    server = GatewayServer(App(), transport=transport, scheduler=scheduler)
+    server.start()
+    generation = server.lifecycle.current
+
+    def cancelled(*args, **kwargs):
+        raise GeneratorExit()
+
+    if cancel_at == "construction":
+        monkeypatch.setattr(gateway_server_module, "GatewayConnection", cancelled)
+    elif cancel_at == "spawn":
+        monkeypatch.setattr(scheduler, "spawn_connection", cancelled)
+    else:
+        def call(fn, *args):
+            if fn == server._start_accepted_connection:
+                raise GeneratorExit()
+            return fn(*args)
+
+        monkeypatch.setattr(virtual_thread, "call", call)
+    with pytest.raises(GeneratorExit):
+        getattr(server, entry)()
+    assert transport.closed == ([52] if entry == "accept_once" else [52, 53])
+    assert server.connections == []
+    assert server.connection_owners == []
+    assert generation.references == 1
+    assert server.lifecycle.metrics.get("connections_active") == 0
+
+
+def test_accept_ready_drain_releases_batch_without_spawning() -> None:
+    class DrainingTransport(FakeTransport):
+        def accept(self, listener_fd: int):
+            if not self.accepts:
+                server.request_stop()
+            return super().accept(listener_fd)
+
+    transport = DrainingTransport()
+    transport.accepts = [
+        (PCC_SOCKET_PROGRESS, fd, "10.0.0.8") for fd in (52, 53)
+    ]
+    scheduler = FakeScheduler()
+    server = GatewayServer(App(), transport=transport, scheduler=scheduler)
+    server.start()
+    generation = server.lifecycle.current
+    assert server.accept_ready() == 1
+    assert transport.closed == [52, 53]
+    assert server.connections == []
+    assert len(scheduler.spawned) == 1
+    assert generation.references == 1
+    assert server.lifecycle.metrics.get("connections_active") == 0
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2])
+def test_accept_ready_preserves_admission_bound(limit) -> None:
+    transport = FakeTransport()
+    transport.accepts = [
+        (PCC_SOCKET_PROGRESS, fd, "10.0.0.8") for fd in (52, 53, 54)
+    ]
+    server = GatewayServer(
+        App(),
+        config=GatewayConfig(admission=AdmissionLimits(max_connections=limit)),
+        transport=transport,
+        scheduler=FakeScheduler(),
+    )
+    server.start()
+    server.accept_ready()
+    assert len(server.connections) == limit
+    assert server.lifecycle.metrics.get("connections_active") == limit
+    if limit:
+        assert server.accept_ready() == 1
+    assert len(transport.closed) == 1
+    assert server.lifecycle.metrics.get("connections_rejected") == 1
+    for connection in list(server.connections):
+        connection.close("test")
+        server._connection_finished(connection)
+    assert server.lifecycle.metrics.get("connections_active") == 0
+
+
+class DeferredScheduler(FakeScheduler):
+    defer_connection_initialization = True
+
+    def spawn_accepted(self, server, owner):
+        self.spawned.append(("accepted", server, owner))
+        return len(self.spawned)
+
+
+def _deferred_server():
+    transport = FakeTransport()
+    transport.accepts = [(PCC_SOCKET_PROGRESS, 52, "10.0.0.8")]
+    scheduler = DeferredScheduler()
+    server = GatewayServer(App(), transport=transport, scheduler=scheduler)
+    server.start()
+    return server, transport, scheduler
+
+
+def test_native_accept_initializes_only_when_connection_task_runs(monkeypatch):
+    server, transport, scheduler = _deferred_server()
+    constructed = []
+
+    def construct(*args, **kwargs):
+        constructed.append(args[1])
+        return GatewayConnection(*args, **kwargs)
+
+    monkeypatch.setattr(gateway_server_module, "GatewayConnection", construct)
+    monkeypatch.setattr(
+        gateway_server_module, "_run_gateway_connection",
+        lambda connection: connection.close("test"),
+    )
+    assert server.accept_ready() == 1
+    assert constructed == []
+    assert server.connections == []
+    assert server.lifecycle.metrics.get("connections_active") == 1
+    owner = server.connection_owners[0]
+    gateway_server_module._gateway_accepted_entry(server, owner)
+    assert constructed == [52]
+    assert transport.closed == [52]
+    assert owner.connection.vthread == owner.vthread
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    assert server.lifecycle.current.references == 1
+    scheduler.outcome_value = virtual_thread.OUTCOME_RETURNED
+    assert server._reap_connection_owners() == (True, None)
+    assert owner.vthread is None
+    assert owner.connection.vthread is None
+
+
+def test_unstarted_connection_cancellation_releases_socket_after_terminal():
+    server, transport, scheduler = _deferred_server()
+    server.accept_ready()
+    assert server._reap_connection_owners() == (False, None)
+    assert transport.closed == []
+    scheduler.outcome_value = virtual_thread.OUTCOME_CANCELLED
+    assert server._reap_connection_owners() == (True, None)
+    assert server._reap_connection_owners() == (True, None)
+    assert transport.closed == [52]
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    assert server.lifecycle.current.references == 1
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, GeneratorExit])
+def test_deferred_construction_failure_releases_connection_owners(monkeypatch, failure):
+    server, transport, scheduler = _deferred_server()
+    server.accept_ready()
+    owner = server.connection_owners[0]
+
+    def construct(*args, **kwargs):
+        raise failure()
+
+    monkeypatch.setattr(gateway_server_module, "GatewayConnection", construct)
+    with pytest.raises(failure):
+        gateway_server_module._gateway_accepted_entry(server, owner)
+    scheduler.outcome_value = virtual_thread.OUTCOME_RAISED
+    assert server._reap_connection_owners() == (True, None)
+    assert transport.closed == [52]
+    assert server.connections == []
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    assert server.lifecycle.current.references == 1
+
+
+@pytest.mark.parametrize("during_initialization", [False, True])
+def test_deferred_connection_observes_drain_before_serving(monkeypatch, during_initialization):
+    server, transport, scheduler = _deferred_server()
+    server.accept_ready()
+    owner = server.connection_owners[0]
+
+    def construct(*args, **kwargs):
+        assert during_initialization
+        server.request_stop()
+        return GatewayConnection(*args, **kwargs)
+
+    def forbidden(connection):
+        raise AssertionError("connection served after drain")
+
+    monkeypatch.setattr(gateway_server_module, "GatewayConnection", construct)
+    monkeypatch.setattr(gateway_server_module, "_run_gateway_connection", forbidden)
+    if not during_initialization:
+        server.request_stop()
+    gateway_server_module._gateway_accepted_entry(server, owner)
+    scheduler.outcome_value = virtual_thread.OUTCOME_RETURNED
+    assert server._reap_connection_owners() == (True, None)
+    assert transport.closed == [52]
+    assert server.connections == []
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    assert server.lifecycle.current.references == 1
+
+
+def test_deferred_spawn_failure_releases_whole_pending_batch(monkeypatch):
+    server, transport, scheduler = _deferred_server()
+    transport.accepts.append((PCC_SOCKET_PROGRESS, 53, "10.0.0.9"))
+
+    def fail_spawn(server, owner):
+        raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr(scheduler, "spawn_accepted", fail_spawn)
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        server.accept_ready()
+    assert transport.closed == [52, 53]
+    assert server.connection_owners == []
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    assert server.lifecycle.current.references == 1
+
+
+def test_deferred_task_can_initialize_before_spawn_returns(monkeypatch):
+    server, transport, scheduler = _deferred_server()
+
+    def start_immediately(server, owner):
+        server._initialize_accepted_owner(owner)
+        return 42
+
+    monkeypatch.setattr(scheduler, "spawn_accepted", start_immediately)
+    server.accept_ready()
+    owner = server.connection_owners[0]
+    assert owner.vthread == owner.connection.vthread == 42
+    owner.connection.close("test")
+    server._connection_finished(owner.connection)
+    scheduler.outcome_value = virtual_thread.OUTCOME_RETURNED
+    assert server._reap_connection_owners() == (True, None)
+    assert transport.closed == [52]
+    assert server.lifecycle.metrics.get("connections_active") == 0
+
+
+def test_reaper_preserves_value_equal_live_owner_and_new_publication():
+    class Owner:
+        def __init__(self, thread):
+            self.vthread = thread
+            self._server_owner_index = -1
+
+        def __eq__(self, other):
+            return isinstance(other, Owner)
+
+    live, done, appended = Owner("live"), Owner("done"), Owner("appended")
+
+    class PublishingScheduler(FakeScheduler):
+        def outcome(self, thread):
+            if thread == "done":
+                server.connection_owners.append(appended)
+                appended._server_owner_index = len(server.connection_owners) - 1
+                return virtual_thread.OUTCOME_RETURNED
+            return virtual_thread.OUTCOME_PENDING
+
+    server = GatewayServer(App(), transport=FakeTransport(), scheduler=PublishingScheduler())
+    server.connection_owners = [live, done]
+    live._server_owner_index = 0
+    done._server_owner_index = 1
+    ledger = server.connection_owners
+    assert server._reap_connection_owners() == (False, None)
+    assert server.connection_owners is ledger
+    assert [id(owner) for owner in server.connection_owners] == [id(live), id(appended)]
+    assert live.vthread == "live"
+    assert done.vthread is None
+
+
+def test_reaper_releases_terminal_handle_outside_connections_lock():
+    server = GatewayServer(App(), transport=FakeTransport(), scheduler=FakeScheduler())
+    server.scheduler.outcome_value = virtual_thread.OUTCOME_RETURNED
+
+    class Owner:
+        def __init__(self):
+            self.handle = "done"
+            self._server_owner_index = 0
+
+        @property
+        def vthread(self):
+            return self.handle
+
+        @vthread.setter
+        def vthread(self, value):
+            assert server.connections_lock.acquire(False), "task release held accept lock"
+            server.connections_lock.release()
+            self.handle = value
+
+    owner = Owner()
+    server.connection_owners = [owner]
+    assert server._reap_connection_owners() == (True, None)
+    assert owner.vthread is None
+    assert server.connection_owners == []
+
+
+@pytest.mark.parametrize("count", [64, 256, 1024])
+def test_task_owner_retirement_does_not_partition_under_publication_lock(count):
+    class Owner:
+        def __init__(self, index):
+            self.vthread = index + 1
+            self._server_owner_index = index
+
+        def __eq__(self, other):
+            raise AssertionError("owner retirement must use identity")
+
+    class Ledger(list):
+        iterations = 0
+        operations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+        def __getitem__(self, index):
+            self.operations += 1
+            return super().__getitem__(index)
+
+        def __setitem__(self, index, value):
+            assert not isinstance(index, slice), "no bulk rewrite under the lock"
+            self.operations += 1
+            return super().__setitem__(index, value)
+
+        def pop(self):
+            self.operations += 1
+            return super().pop()
+
+    server = GatewayServer(App(), transport=FakeTransport(), scheduler=FakeScheduler())
+    server.scheduler.outcome_value = virtual_thread.OUTCOME_RETURNED
+    owners = [Owner(index) for index in range(count)]
+    ledger = Ledger(owners)
+    server.connection_owners = ledger
+    assert server._reap_connection_owners() == (True, None)
+    assert server.connection_owners is ledger and not ledger
+    assert ledger.iterations == 1  # Snapshot only; no second locked partition.
+    assert ledger.operations <= 3 * count
+    assert all(owner.vthread is None and owner._server_owner_index == -1 for owner in owners)
+
+
+def test_connection_finish_removes_exact_value_equal_connection(monkeypatch):
+    class EqualConnection(GatewayConnection):
+        def __eq__(self, other):
+            return isinstance(other, EqualConnection)
+
+    monkeypatch.setattr(gateway_server_module, "GatewayConnection", EqualConnection)
+    transport = FakeTransport()
+    transport.accepts = [
+        (PCC_SOCKET_PROGRESS, fd, "10.0.0.8") for fd in (52, 53)
+    ]
+    server = GatewayServer(App(), transport=transport, scheduler=FakeScheduler())
+    server.start()
+    assert server.accept_once() == server.accept_once() == 1
+    first, second = server.connections
+    second.close("test")
+    server._connection_finished(second)
+    assert len(server.connections) == 1 and server.connections[0] is first
+    assert server.lifecycle.metrics.get("connections_active") == 1
+    first.close("test")
+    server._connection_finished(first)
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    server.app.shutdown()
+
+
+@pytest.mark.parametrize("count", [64, 256, 1024])
+def test_connection_cohort_retirement_has_bounded_ledger_work(count):
+    class CountedLedger(list):
+        operations = 0
+
+        def __getitem__(self, index):
+            self.operations += 1
+            return super().__getitem__(index)
+
+        def __setitem__(self, index, value):
+            self.operations += 1
+            return super().__setitem__(index, value)
+
+        def pop(self):
+            self.operations += 1
+            return super().pop()
+
+        def __delitem__(self, index):
+            raise AssertionError("retirement must not shift the remaining cohort")
+
+    transport = FakeTransport()
+    transport.accepts = [
+        (PCC_SOCKET_PROGRESS, 100 + index, "10.0.0.8") for index in range(count)
+    ]
+    server = GatewayServer(App(), transport=transport, scheduler=FakeScheduler())
+    server.start()
+    assert server.accept_ready() == 1
+    snapshot = list(server.connections)
+    ledger = CountedLedger(snapshot)
+    server.connections = ledger
+    for connection in snapshot:
+        connection.close("test")
+        server._connection_finished(connection)
+        server._connection_finished(connection)
+    assert server.connections is ledger and not ledger
+    assert ledger.operations <= 3 * count
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    assert all(connection._server_connection_index == -1 for connection in snapshot)
+    server.app.shutdown()
+
+
+def test_spawn_failure_keeps_other_value_equal_connection(monkeypatch):
+    class EqualConnection(GatewayConnection):
+        def __eq__(self, other):
+            return isinstance(other, EqualConnection)
+
+    class FailSecond(FakeScheduler):
+        def spawn_connection(self, server, connection):
+            if connection.fd == 53:
+                raise RuntimeError("spawn failed")
+            return super().spawn_connection(server, connection)
+
+    monkeypatch.setattr(gateway_server_module, "GatewayConnection", EqualConnection)
+    transport = FakeTransport()
+    transport.accepts = [(PCC_SOCKET_PROGRESS, fd, "10.0.0.8") for fd in (52, 53)]
+    server = GatewayServer(App(), transport=transport, scheduler=FailSecond())
+    server.start()
+    assert server.accept_once() == 1
+    first = server.connections[0]
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        server.accept_once()
+    assert len(server.connections) == 1 and server.connections[0] is first
+    assert not first.closed and transport.closed == [53]
+    assert server.lifecycle.metrics.get("connections_active") == 1
+    first.close("test")
+    server._connection_finished(first)
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    server.app.shutdown()
+
+
+def test_spawn_failure_after_completion_does_not_release_admission_twice(monkeypatch):
+    class FinishThenFail(FakeScheduler):
+        def spawn_connection(self, server, connection):
+            connection.close("test")
+            server._connection_finished(connection)
+            raise RuntimeError("spawn publication failed")
+
+    transport = FakeTransport()
+    transport.accepts = [(PCC_SOCKET_PROGRESS, 52, "10.0.0.8")]
+    server = GatewayServer(App(), transport=transport, scheduler=FinishThenFail())
+    server.start()
+    release_calls = []
+    original_release = server.lifecycle.release_connection
+
+    def counted_release():
+        release_calls.append(True)
+        return original_release()
+
+    monkeypatch.setattr(server.lifecycle, "release_connection", counted_release)
+    with pytest.raises(RuntimeError, match="spawn publication failed"):
+        server.accept_once()
+    assert server.connections == [] and transport.closed == [52]
+    assert release_calls == [True]
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    server.app.shutdown()
+
+
+@pytest.mark.parametrize("entry", ["accept_once", "accept_ready"])
+def test_generation_capture_cancellation_closes_admitted_socket(monkeypatch, entry):
+    server, transport, scheduler = _deferred_server()
+
+    def interrupted():
+        raise GeneratorExit()
+
+    monkeypatch.setattr(server.lifecycle, "try_acquire_generation", interrupted)
+    with pytest.raises(GeneratorExit):
+        getattr(server, entry)()
+    assert transport.closed == [52]
+    assert server.lifecycle.metrics.get("connections_active") == 0
+    assert server.lifecycle.current.references == 1
+    assert server.connection_owners == []
+
+
+def test_rejected_close_failure_is_not_closed_again(monkeypatch):
+    server, transport, scheduler = _deferred_server()
+    monkeypatch.setattr(server.lifecycle, "admit_connection", lambda: False)
+
+    def close(fd):
+        transport.closed.append(fd)
+        raise RuntimeError("close failed after releasing fd")
+
+    monkeypatch.setattr(transport, "close", close)
+    with pytest.raises(RuntimeError, match="close failed"):
+        server.accept_ready()
+    assert transport.closed == [52]
+    assert server.lifecycle.metrics.get("connections_active") == 0
 
 
 def test_listener_admission_rejects_before_spawn() -> None:
@@ -2791,10 +3399,10 @@ def test_app_run_has_top_level_pcc1_gateway_closure_edge() -> None:
 
 
 def test_native_spawn_entries_have_compiler_visible_may_park_chain() -> None:
-    from pcc.py_frontend.codegen.vthread_effect_analysis import (
+    from pcc.frontends.python.codegen.vthread_effect_analysis import (
         compute_vthread_may_park_functions,
     )
-    from pcc.py_frontend.parser import parse
+    from pcc.frontends.python.parser import parse
 
     path = REPO / "pcc_gateway" / "server.py"
     module = parse(path.read_text(encoding="utf-8"), str(path))

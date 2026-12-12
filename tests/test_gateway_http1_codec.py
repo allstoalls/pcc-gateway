@@ -80,6 +80,24 @@ def test_latin1_header_octets_survive_request_and_response_encoding() -> None:
     assert b"x-label: \xff\r\n" in wire
 
 
+def test_latin1_conversion_preserves_every_octet_and_empty_values() -> None:
+    data = bytes(range(256))
+    text = "".join(chr(value) for value in range(256))
+    assert http1_module._latin1_text(data) == text
+    assert http1_module._latin1_bytes(text) == data
+    assert http1_module._latin1_text(b"") == ""
+    assert http1_module._latin1_bytes("") == b""
+
+
+@pytest.mark.parametrize("value", ["\u0100", "\ud800", "\U0010ffff", "valid\u20ac"])
+def test_latin1_conversion_keeps_the_http_error_boundary(value: str) -> None:
+    with pytest.raises(Http1Error) as caught:
+        http1_module._latin1_bytes(value)
+    assert caught.value.status == 500
+    assert caught.value.code == "bad-header"
+    assert str(caught.value) == "header value is outside Latin-1"
+
+
 def test_chunked_body_and_trailers_are_incremental() -> None:
     codec = Http1ServerCodec()
     events = codec.feed(
@@ -410,3 +428,100 @@ main()
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
     assert "PCC1_HTTP1_CODEC_OK" in ran.stdout
+
+
+@pytest.mark.parametrize("prefix", [b"", b"0" * 5000], ids=["plain", "leading-zeros"])
+def test_content_length_uses_numeric_limit_without_host_integer_conversion(prefix):
+    codec = Http1ServerCodec(max_body_bytes=9)
+    events = codec.feed(
+        b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: "
+        + prefix + b"9\r\n\r\n123456789"
+    )
+    assert events[0].content_length == 9
+    assert events[1].data == b"123456789"
+    assert isinstance(events[2], RequestEnd)
+    events[1].release()
+
+
+@pytest.mark.parametrize("length", [b"10", b"9" * 5000, b"0" * 5000 + b"10"], ids=["limit-plus-one", "huge", "leading-zeros"])
+def test_oversized_decimal_length_stays_inside_http_error_boundary(length, monkeypatch):
+    created = _track_body_chunks(monkeypatch)
+    codec = Http1ServerCodec(max_body_bytes=9)
+    with pytest.raises(Http1Error) as error:
+        codec.feed(
+            b"POST /first HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\n\r\nx"
+            b"POST /second HTTP/1.1\r\nHost: example.test\r\nContent-Length: "
+            + length + b"\r\n\r\n"
+        )
+    assert error.value.status == 413
+    assert error.value.code == "body-too-large"
+    assert len(created) == 1
+    assert created[0].released and created[0].release_calls == 1
+
+
+@pytest.mark.parametrize("fragment_size", [1, 2, 3, 7, 31])
+def test_incremental_delimiters_reset_across_chunks_trailers_and_pipeline(fragment_size):
+    codec = Http1ServerCodec()
+    payload = (
+        b"POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"3;name=value\r\nabc\r\n0\r\nX-Tail: yes\r\n\r\n"
+        b"GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
+    )
+    events = []
+    for offset in range(0, len(payload), fragment_size):
+        events.extend(codec.feed(payload[offset:offset + fragment_size]))
+    assert [event.target for event in events if isinstance(event, RequestHead)] == ["/upload", "/next"]
+    bodies = [event for event in events if isinstance(event, BodyChunk)]
+    assert b"".join(event.data for event in bodies) == b"abc"
+    for event in bodies:
+        event.release()
+    ends = [event for event in events if isinstance(event, RequestEnd)]
+    assert len(ends) == 2 and ends[0].trailers == [("x-tail", "yes")]
+    assert codec.buffer == bytearray()
+
+
+def test_fragmented_header_search_visits_only_a_linear_byte_window(monkeypatch):
+    original = http1_module._find_double_crlf
+    windows = []
+    def counted(data, start=0):
+        windows.append(max(0, len(data) - start))
+        return original(data, start)
+    monkeypatch.setattr(http1_module, "_find_double_crlf", counted)
+    payload = b"GET / HTTP/1.1\r\nHost: x\r\nX-Value: " + b"a" * 2048 + b"\r\n\r\n"
+    codec = Http1ServerCodec()
+    events = []
+    for byte in payload:
+        events.extend(codec.feed(bytes([byte])))
+    assert len(events) == 2 and events[0].header("x-value") == "a" * 2048
+    # Four-byte fragment windows plus one final complete-head scan.
+    assert sum(windows) <= 5 * len(payload)
+
+
+def test_fragmented_request_line_still_enforces_its_limit():
+    codec = Http1ServerCodec(max_request_line=16)
+    with pytest.raises(Http1Error) as error:
+        for byte in b"GET /abcdefghijklmnop HTTP/1.1\r\nHost: x\r\n\r\n":
+            codec.feed(bytes([byte]))
+    assert error.value.status == 414
+
+
+def test_long_fragmented_header_does_not_hide_the_next_request_line_limit():
+    codec = Http1ServerCodec(max_request_line=32)
+    payload = b"GET / HTTP/1.1\r\nHost: x\r\nX-Value: " + b"a" * 200 + b"\r\n\r\n"
+    events = []
+    for byte in payload:
+        events.extend(codec.feed(bytes([byte])))
+    assert len(events) == 2 and events[0].header("x-value") == "a" * 200
+    with pytest.raises(Http1Error) as error:
+        codec.feed(b"GET /" + b"b" * 40)
+    assert error.value.status == 414
+
+
+def test_complete_headers_do_not_enter_fragment_scan_bookkeeping(monkeypatch):
+    codec = Http1ServerCodec()
+    def unexpected(first):
+        raise AssertionError("complete header entered partial scan")
+    monkeypatch.setattr(codec, "_scan_incomplete_head", unexpected)
+    events = codec.feed(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert len(events) == 2
+    assert codec.feed(b"") == []

@@ -5,7 +5,7 @@ The protocol core is deliberately transport-independent: tests and current-
 socket or event-loop implementations.  ``NativeSocketTransport`` is the
 production bridge to pcc's freestanding, nonblocking observation ABI.  Each
 accepted connection is scheduled as one pcc virtual thread and blocking-looking
-waits lower to ``block_current_on_fd``; the underlying carrier is not meant to
+waits lower to ``wait_current_on_fd``; the underlying carrier is not meant to
 block.
 
 This slice owns local HTTP/1 dispatch, TLS listener driving and pcc-owned
@@ -13,7 +13,14 @@ numeric/hosts/DNS HTTP/1 upstreams.  TLS cryptography stays behind the reviewed
 native provider ABI; no Python ``ssl`` or host interpreter participates.
 """
 
-from pcc.extern import c_int64, c_ptr, extern, c_obj, c_rawptr
+from pcc.extern import (
+    c_int64,
+    c_obj,
+    c_ptr,
+    c_rawptr,
+    c_str,
+    extern,
+)
 from pcc.unsafe import abi_constant, load_i64, null, ptr_add, stack_alloc
 import pcc.virtual_thread as virtual_thread
 import threading
@@ -81,31 +88,33 @@ _PROXY_CLIENT_OBSERVE_SLICE_MS = 25
 _PROXY_DOWNSTREAM_RESPONSE_COMMITTED = "downstream-protocol-committed"
 
 
+# Buffer/C-string addresses may reside in boxed method locals. Declare those
+# arguments as raw pointers; py_str_utf8 still receives the managed string.
 _platform_tcp_listen_with_backlog = extern(
     "pcc_platform_tcp_listen_with_backlog",
-    (c_ptr, c_ptr, c_int64, c_int64),
+    (c_rawptr, c_rawptr, c_int64, c_int64),
     c_int64,
 )
 _platform_tcp_accept_observe = extern(
-    "pcc_platform_tcp_accept_observe", (c_int64, c_ptr), c_int64
+    "pcc_platform_tcp_accept_observe", (c_int64, c_rawptr), c_int64
 )
 _platform_socket_peer_text = extern(
-    "pcc_platform_socket_peer_text", (c_int64, c_ptr, c_int64), c_int64
+    "pcc_platform_socket_peer_text", (c_int64, c_rawptr, c_int64), c_int64
 )
 _platform_tcp_connect_start = extern(
-    "pcc_platform_tcp_connect_start", (c_ptr, c_ptr, c_ptr), c_int64
+    "pcc_platform_tcp_connect_start", (c_str, c_str, c_rawptr), c_int64
 )
 _platform_socket_connect_observe = extern(
     "pcc_platform_socket_connect_observe", (c_int64, c_int64), c_int64
 )
 _platform_socket_read_observe = extern(
     "pcc_platform_socket_read_observe",
-    (c_int64, c_ptr, c_int64, c_int64, c_ptr),
+    (c_int64, c_rawptr, c_int64, c_int64, c_rawptr),
     c_int64,
 )
 _platform_socket_write_observe = extern(
     "pcc_platform_socket_write_observe",
-    (c_int64, c_ptr, c_int64, c_int64, c_ptr),
+    (c_int64, c_rawptr, c_int64, c_int64, c_rawptr),
     c_int64,
 )
 _platform_socket_shutdown = extern(
@@ -115,8 +124,8 @@ _platform_close = extern("pcc_platform_close", (c_int64,), c_int64)
 _platform_monotonic_us = extern("pcc_platform_monotonic_us", (), c_int64)
 _platform_sleep_ns = extern("pcc_platform_sleep_ns", (c_int64,), c_int64)
 _py_str_utf8 = extern("py_str_utf8", (c_ptr,), c_rawptr)
-_py_str_new = extern("py_str_new", (c_ptr, c_int64), c_obj)
-_py_bytes_new = extern("py_bytes_new", (c_ptr, c_int64), c_obj)
+_py_str_new = extern("py_str_new", (c_rawptr, c_int64), c_obj)
+_py_bytes_new = extern("py_bytes_new", (c_rawptr, c_int64), c_obj)
 
 
 class GatewayError(RuntimeError):
@@ -238,8 +247,8 @@ class NativeSocketTransport:
             return -1
         output_fd = stack_alloc(8)
         outcome = _platform_tcp_connect_start(
-            _py_str_utf8(address),
-            _py_str_utf8(str(endpoint.port)),
+            address,
+            str(endpoint.port),
             output_fd,
         )
         fd = load_i64(output_fd, 0)
@@ -287,8 +296,8 @@ class NativeSocketTransport:
 
 
 def _park_native_fd(fd: int, events: int, timeout_ms: int) -> None:
-    """Compiler-visible park leaf for transitive ``may_park`` analysis."""
-    virtual_thread.block_current_on_fd(fd, events, timeout_ms)
+    """Register readiness after the nonblocking transport reported no progress."""
+    virtual_thread.wait_current_on_fd(fd, events, timeout_ms)
 
 
 def _gateway_accept_entry(server) -> None:
@@ -301,7 +310,7 @@ def _gateway_accept_entry(server) -> None:
             raise GatewayTransportError(
                 "gateway listener descriptor changed under accept owner"
             )
-        accepted = virtual_thread.call(server.accept_once, listener_fd)
+        accepted = virtual_thread.call(server.accept_ready, listener_fd)
         if accepted == 0:
             if server.transport.native_virtual_threads:
                 _park_native_fd(
@@ -324,6 +333,36 @@ def _gateway_connection_entry(server, connection) -> None:
         virtual_thread.call(server._connection_finished, connection)
 
 
+class _AcceptedSocketOwner:
+    """Admission and socket owner before a connection task begins."""
+
+    def __init__(self, record) -> None:
+        self.pending = [record]
+        self.connection = None
+        self.vthread = None
+        self._server_owner_index = -1
+
+
+def _gateway_accepted_entry(server, owner) -> None:
+    connection = None
+    try:
+        if server.lifecycle.state != STATE_RUNNING:
+            return
+        connection = virtual_thread.call(server._initialize_accepted_owner, owner)
+        # Publication precedes this check: shutdown either sees the connection
+        # in its snapshot, or this task observes the drain and closes it itself.
+        if server.lifecycle.state != STATE_RUNNING:
+            virtual_thread.call(connection.close, "gateway-drain")
+            return
+        _run_gateway_connection(connection)
+    finally:
+        try:
+            if connection is not None:
+                virtual_thread.call(server._connection_finished, connection)
+        finally:
+            virtual_thread.call(server._release_accepted_owner, owner)
+
+
 def _gateway_local_handler_entry(connection: GatewayConnection, request):
     """Closed spawn target for one open-world pcc_gateway.web dispatch callback."""
     return virtual_thread.call(connection.app.dispatch, request)
@@ -331,6 +370,8 @@ def _gateway_local_handler_entry(connection: GatewayConnection, request):
 
 class NativeVirtualThreadScheduler:
     """Concrete spawn sites keep pcc1 continuation analysis closed-world."""
+
+    defer_connection_initialization = True
 
     def start(self, carrier_count: int) -> int:
         return virtual_thread.carrier_pool_start(carrier_count)
@@ -343,6 +384,9 @@ class NativeVirtualThreadScheduler:
 
     def spawn_connection(self, server, connection):
         return virtual_thread.spawn(_gateway_connection_entry, server, connection)
+
+    def spawn_accepted(self, server, owner):
+        return virtual_thread.spawn(_gateway_accepted_entry, server, owner)
 
     def cancel(self, thread) -> bool:
         return virtual_thread.cancel(thread)
@@ -394,6 +438,10 @@ class GatewayConnection:
             hooks = GatewayHooks()
         self.app = app
         self.fd = fd
+        # Only the server's connection ledger owns this position. Snapshots
+        # retain their objects independently; removal does not scan the ledger.
+        self._server_connection_index = -1
+        self._server_owner_index = -1
         self.transport = transport
         self.lifecycle = lifecycle
         self.generation = generation
@@ -478,12 +526,7 @@ class GatewayConnection:
             self.write_deadline_ms = self.now_ms() + self.config.write_timeout_ms
 
     def peek_output(self, limit: int = -1) -> bytes:
-        views = self.output.peek_views(limit)
-        result = bytearray(b"")
-        for view in views:
-            result.extend(view.to_bytes())
-            view.release()
-        return bytes(result)
+        return self.output.peek_bytes(limit)
 
     def take_output(self, limit: int = -1) -> bytes:
         result = self.peek_output(limit)
@@ -679,6 +722,16 @@ class GatewayConnection:
         if first_error is not None:
             raise first_error
 
+    def _response_keep_alive(self) -> bool:
+        # Completion closes the connection at this limit. Advertise that
+        # decision in the current head, before any body bytes are committed.
+        return (
+            self.current_keep_alive
+            and not self.close_after_flush
+            and self.requests_completed + 1 < self.config.max_requests_per_connection
+            and self.lifecycle.observed_state == STATE_RUNNING
+        )
+
     def _begin_streaming_response(self, request, response, admitted: bool) -> None:
         # User iterator construction may execute arbitrary __iter__ code and
         # raise.  Do it before queueing a committed head or publishing any
@@ -692,7 +745,7 @@ class GatewayConnection:
                 "connection",
             ):
                 headers.append((name, value))
-        keep_alive = self.current_keep_alive and not self.close_after_flush
+        keep_alive = self._response_keep_alive()
         self._queue_bytes(
             self.encoder.head(
                 response.status,
@@ -746,7 +799,7 @@ class GatewayConnection:
         if (
             not self.current_keep_alive
             or self.requests_completed >= self.config.max_requests_per_connection
-            or self.lifecycle.state != STATE_RUNNING
+            or self.lifecycle.observed_state != STATE_RUNNING
         ):
             self.close_after_flush = True
         if primary_error is not None:
@@ -877,7 +930,7 @@ class GatewayConnection:
                 continue
             headers.append((name, value))
 
-        keep_alive = self.current_keep_alive and not self.close_after_flush
+        keep_alive = self._response_keep_alive()
         content_length_forbidden = (
             100 <= response.status < 200 or response.status == 204
         )
@@ -974,7 +1027,7 @@ class GatewayConnection:
         if (
             not self.current_keep_alive
             or self.requests_completed >= self.config.max_requests_per_connection
-            or self.lifecycle.state != STATE_RUNNING
+            or self.lifecycle.observed_state != STATE_RUNNING
         ):
             self.close_after_flush = True
 
@@ -1068,7 +1121,7 @@ class GatewayConnection:
         if (
             not self.current_keep_alive
             or self.requests_completed >= self.config.max_requests_per_connection
-            or self.lifecycle.state != STATE_RUNNING
+            or self.lifecycle.observed_state != STATE_RUNNING
         ):
             self.close_after_flush = True
 
@@ -1132,7 +1185,7 @@ class GatewayConnection:
                     handled += 1
             if (
                 self.current_request is None
-                and self.codec.state == "HEAD"
+                and (self.codec.state == "HEAD" or self.codec.state == "HEAD_PARTIAL")
                 and len(self.codec.buffer) > 0
                 and self.header_deadline_ms < 0
             ):
@@ -2100,6 +2153,7 @@ def _proxy_exchange_attempt(connection: GatewayConnection, plan, pool, attempt: 
             high_watermark=connection.config.buffers.high_watermark,
             max_buffered_bytes=connection.config.buffers.connection_bytes,
             accounting=connection.lifecycle,
+            downstream_keep_alive=connection._response_keep_alive(),
         )
         failure = _proxy_write_queued(
             connection, pooled.handle, exchange, deadline, request
@@ -2382,7 +2436,7 @@ def _run_gateway_proxy(connection: GatewayConnection) -> None:
                     not connection.current_keep_alive
                     or connection.requests_completed
                     >= connection.config.max_requests_per_connection
-                    or connection.lifecycle.state != STATE_RUNNING
+                    or connection.lifecycle.observed_state != STATE_RUNNING
                 ):
                     connection.close_after_flush = True
             except Exception as error:
@@ -2589,7 +2643,7 @@ def _run_gateway_connection(connection: GatewayConnection) -> None:
                 reason = "response-complete"
                 break
             if (
-                connection.lifecycle.state != STATE_RUNNING
+                connection.lifecycle.observed_state != STATE_RUNNING
                 and connection.current_request is None
             ):
                 reason = "drain"
@@ -2767,6 +2821,9 @@ class GatewayServer:
         self.resolver = resolver
         self.dns_transport = dns_transport
         self.scheduler = scheduler
+        self.defer_connection_initialization = getattr(
+            scheduler, "defer_connection_initialization", False
+        )
         self.hooks = hooks
         if process_control is None:
             process_control = GatewayProcessControl()
@@ -2894,27 +2951,149 @@ class GatewayServer:
             raise
 
     def accept_once(self, listener_fd: int = -1) -> int:
+        return virtual_thread.call(self._accept_batch, listener_fd, True)
+
+    def accept_ready(self, listener_fd: int = -1) -> int:
+        return virtual_thread.call(self._accept_batch, listener_fd, False)
+
+    def _accept_batch(self, listener_fd: int, single: bool) -> int:
+        """Own admission and publication in one resumable batch.
+
+        No per-socket continuation is needed merely to acquire a generation or
+        publish a task. Slow cleanup can still park through explicit calls.
+        """
         if listener_fd < 0:
             listener_fd = self.listener_fd
-        if (
-            listener_fd < 0
-            or listener_fd != self.listener_fd
-            or self.lifecycle.state != STATE_RUNNING
-        ):
-            return 0
-        outcome, fd, client_ip = self.transport.accept(listener_fd)
-        if outcome == PCC_SOCKET_WOULD_BLOCK:
-            return 0
-        if outcome != PCC_SOCKET_PROGRESS or fd < 0:
-            raise GatewayTransportError("socket accept observation failed")
-        if not self.lifecycle.admit_connection():
+        limit = self.config.admission.max_connections
+        if single or limit < 1:
+            limit = 1
+        pending = []
+        transferred = 0
+        progress = 0
+        try:
+            while len(pending) < limit:
+                if (
+                    listener_fd < 0 or listener_fd != self.listener_fd
+                    or self.lifecycle.state != STATE_RUNNING
+                ):
+                    break
+                outcome, fd, client_ip = self.transport.accept(listener_fd)
+                if outcome == PCC_SOCKET_WOULD_BLOCK:
+                    break
+                if outcome != PCC_SOCKET_PROGRESS or fd < 0:
+                    raise GatewayTransportError("socket accept observation failed")
+                socket_owned = True
+                admitted = False
+                generation = None
+                try:
+                    if not self.lifecycle.admit_connection():
+                        # A close callback may raise after closing the fd.
+                        # Transfer before invoking it to avoid a double close.
+                        socket_owned = False
+                        virtual_thread.call(self.transport.close, fd)
+                        progress = 1
+                        if single or self.config.admission.max_connections == 0:
+                            progress = -1
+                        break
+                    admitted = True
+                    self.generation_lock.acquire()
+                    try:
+                        generation = self.lifecycle.try_acquire_generation()
+                    finally:
+                        self.generation_lock.release()
+                    if generation is None:
+                        # Drain won after socket admission, before the
+                        # generation lease. Undo the admission exactly once.
+                        socket_owned = False
+                        virtual_thread.call(self._discard_accepted_connection, fd, None)
+                        progress = 1
+                        break
+                    pending.append((fd, client_ip, generation))
+                    socket_owned = False
+                except BaseException:
+                    if socket_owned:
+                        if admitted:
+                            virtual_thread.call(self._discard_accepted_connection, fd, generation)
+                        else:
+                            try:
+                                virtual_thread.call(self.transport.close, fd)
+                            except BaseException:
+                                pass
+                    raise
+                progress = 1
+            while transferred < len(pending):
+                if self.lifecycle.state != STATE_RUNNING:
+                    break
+                if self.defer_connection_initialization and not single:
+                    task_owner = _AcceptedSocketOwner(pending[transferred])
+                    try:
+                        pending[transferred] = None
+                        thread = self.scheduler.spawn_accepted(self, task_owner)
+                    except BaseException:
+                        virtual_thread.call(self._release_accepted_owner, task_owner)
+                        raise
+                    self._publish_accepted_handle(task_owner, thread)
+                else:
+                    virtual_thread.call(
+                        self._start_accepted_connection, pending, transferred
+                    )
+                transferred += 1
+            return progress
+        finally:
+            # Cancellation, drain, or a failed session must not strand the
+            # sockets which have left the kernel queue but have no task yet.
+            while transferred < len(pending):
+                owner = pending[transferred]
+                transferred += 1
+                if owner is not None:
+                    self._discard_accepted_connection(owner[0], owner[2])
+
+    def _discard_accepted_connection(self, fd: int, generation) -> None:
+        # Every release is independent; preserve the initiating failure even
+        # when a provider's generation cleanup or transport close also fails.
+        if generation is not None:
+            try:
+                generation.release()
+            except Exception:
+                pass
+        try:
+            self.lifecycle.release_connection()
+        except Exception:
+            pass
+        try:
             virtual_thread.call(self.transport.close, fd)
-            return -1
+        except Exception:
+            pass
+
+    def _release_accepted_owner(self, owner) -> None:
+        record = owner.pending[0]
+        if record is not None:
+            owner.pending[0] = None
+            self._discard_accepted_connection(record[0], record[2])
+
+    def _initialize_accepted_owner(self, owner) -> GatewayConnection:
+        connection = virtual_thread.call(
+            self._construct_accepted_connection, owner.pending, 0
+        )
+        self.connections_lock.acquire()
+        try:
+            owner.connection = connection
+            connection.vthread = owner.vthread
+            self.connections.append(connection)
+            connection._server_connection_index = len(self.connections) - 1
+        finally:
+            self.connections_lock.release()
+        return connection
+
+    def _construct_accepted_connection(self, pending, index: int) -> GatewayConnection:
+        fd, client_ip, generation = pending[index]
         self.generation_lock.acquire()
-        generation = None
         tls_channel = None
         try:
-            generation = self.lifecycle.acquire_generation()
+            # Claim only after entering the continuation's cleanup region.
+            # Closing an unstarted continuation never runs its body/finally;
+            # the caller must still own that socket until this point.
+            pending[index] = None
             connection_resolver = self.resolver
             if isinstance(connection_resolver, LazySystemResolver):
                 connection_resolver = connection_resolver.fork()
@@ -2941,7 +3120,7 @@ class GatewayServer:
                 connection_resolver,
                 connection_dns_transport,
             )
-        except Exception:
+        except BaseException:
             # Construction has not published the connection, so this block
             # owns every partially acquired resource.  Provider callbacks are
             # independent failure boundaries: one broken close must never
@@ -2951,25 +3130,21 @@ class GatewayServer:
                     virtual_thread.call(tls_channel.close)
                 except Exception:
                     pass
-            if generation is not None:
-                try:
-                    generation.release()
-                except Exception:
-                    pass
-            try:
-                self.lifecycle.release_connection()
-            except Exception:
-                pass
-            try:
-                virtual_thread.call(self.transport.close, fd)
-            except Exception:
-                pass
+            self._discard_accepted_connection(fd, generation)
             raise
         finally:
             self.generation_lock.release()
+        return connection
+
+    def _start_accepted_connection(self, pending, index: int) -> int:
+        connection = virtual_thread.call(
+            self._construct_accepted_connection, pending, index
+        )
+        generation = connection.generation
         self.connections_lock.acquire()
         try:
             self.connections.append(connection)
+            connection._server_connection_index = len(self.connections) - 1
         finally:
             self.connections_lock.release()
         spawn_error = None
@@ -2981,19 +3156,14 @@ class GatewayServer:
             connection.vthread = self.scheduler.spawn_connection(
                 self, connection
             )
-        except Exception as error:
+        except BaseException as error:
             spawn_error = error
         if spawn_error is None:
-            self.connections_lock.acquire()
-            try:
-                self.connection_owners.append(connection)
-            finally:
-                self.connections_lock.release()
+            self._publish_connection_owner(connection)
         else:
             self.connections_lock.acquire()
             try:
-                if connection in self.connections:
-                    self.connections.remove(connection)
+                removed = self._detach_connection_locked(connection)
             finally:
                 self.connections_lock.release()
         if spawn_error is not None:
@@ -3001,30 +3171,96 @@ class GatewayServer:
             # owned resource.  One failing provider callback must not strand
             # the admission counter or socket owner.
             try:
-                connection.close("spawn-failed")
+                virtual_thread.call(connection.close, "spawn-failed")
             except Exception:
                 pass
-            try:
-                generation.release()
-            except Exception:
-                pass
-            try:
-                self.lifecycle.release_connection()
-            except Exception:
-                pass
+            if removed:
+                try:
+                    generation.release()
+                except Exception:
+                    pass
+                try:
+                    self.lifecycle.release_connection()
+                except Exception:
+                    pass
             raise spawn_error
         return 1
 
     def _accept_loop(self) -> None:
         _gateway_accept_entry(self)
 
-    def _connection_finished(self, connection) -> None:
-        removed = False
+    def _append_connection_owner_locked(self, owner) -> None:
+        index = len(self.connection_owners)
+        self.connection_owners.append(owner)
+        owner._server_owner_index = index
+
+    def _publish_accepted_handle(self, owner, thread) -> None:
+        """Publish bounded metadata without parking the accept continuation.
+
+        A normal helper keeps this short Lock acquire synchronous. Parking the
+        listener here puts its lock wakeup behind ordinary ready work. No task
+        body, provider or resource cleanup runs while the lock is held.
+        """
         self.connections_lock.acquire()
         try:
-            if connection in self.connections:
-                self.connections.remove(connection)
-                removed = True
+            # Initialization may race spawn on another carrier. Both views of
+            # the handle share this publication transaction.
+            owner.vthread = thread
+            if owner.connection is not None:
+                owner.connection.vthread = thread
+            self._append_connection_owner_locked(owner)
+        finally:
+            self.connections_lock.release()
+
+    def _publish_connection_owner(self, owner) -> None:
+        self.connections_lock.acquire()
+        try:
+            self._append_connection_owner_locked(owner)
+        finally:
+            self.connections_lock.release()
+
+    def _retire_connection_owner(self, owner) -> bool:
+        """Detach one exact terminal owner in a bounded metadata transaction."""
+        self.connections_lock.acquire()
+        try:
+            index = owner._server_owner_index
+            if index < 0 or index >= len(self.connection_owners):
+                return False
+            if self.connection_owners[index] is not owner:
+                return False
+            last = self.connection_owners.pop()
+            if last is not owner:
+                self.connection_owners[index] = last
+                last._server_owner_index = index
+            owner._server_owner_index = -1
+            return True
+        finally:
+            self.connections_lock.release()
+
+    def _detach_connection_locked(self, connection) -> bool:
+        """Remove an exact owner in O(1); the caller holds connections_lock.
+
+        Connection iteration has no ordering contract. Keep the list object
+        and fill the removed slot with its last owner, updating that owner's
+        position before releasing the lock. Task retirement has its separate
+        ledger and terminal-outcome barrier.
+        """
+        index = connection._server_connection_index
+        if index < 0 or index >= len(self.connections):
+            return False
+        if self.connections[index] is not connection:
+            return False
+        last = self.connections.pop()
+        if last is not connection:
+            self.connections[index] = last
+            last._server_connection_index = index
+        connection._server_connection_index = -1
+        return True
+
+    def _connection_finished(self, connection) -> None:
+        self.connections_lock.acquire()
+        try:
+            removed = self._detach_connection_locked(connection)
         finally:
             self.connections_lock.release()
         if not removed:
@@ -3109,17 +3345,28 @@ class GatewayServer:
                     )
                 continue
             terminal.append(connection)
+            if isinstance(connection, _AcceptedSocketOwner):
+                # An unstarted cancelled task never enters its finally block.
+                # Terminal outcome is the barrier after which the reaper owns
+                # the still-unclaimed socket; never close a live task's fd.
+                self._release_accepted_owner(connection)
 
-        if terminal:
-            self.connections_lock.acquire()
-            try:
-                for connection in terminal:
-                    if connection in self.connection_owners:
-                        self.connection_owners.remove(connection)
-                        connection.vthread = None
-            finally:
-                self.connections_lock.release()
-        return len(self._connection_owner_snapshot()) == 0, first_error
+        # A whole-ledger Python partition under connections_lock can park the
+        # accept owner for a bulk retirement. Each detach is now O(1), keeps
+        # the list object and any later publication, and uses identity only.
+        for connection in terminal:
+            if self._retire_connection_owner(connection):
+                # Drop terminal frame graphs outside the publication lock.
+                connection.vthread = None
+                if isinstance(connection, _AcceptedSocketOwner):
+                    if connection.connection is not None:
+                        connection.connection.vthread = None
+        self.connections_lock.acquire()
+        try:
+            owners_terminal = len(self.connection_owners) == 0
+        finally:
+            self.connections_lock.release()
+        return owners_terminal, first_error
 
     def reload(self, config: GatewayConfig):
         """Publish a same-listener generation, including TLS certificates."""

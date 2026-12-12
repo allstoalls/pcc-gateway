@@ -169,3 +169,126 @@ main()
         )
         assert ran.returncode == 0, "GC" + str(backend) + ": " + ran.stdout + ran.stderr
         assert "PCC1_GATEWAY_BUFFER_OK" in ran.stdout
+
+
+@pytest.mark.parametrize("segment_size", [1, 3, 9])
+@pytest.mark.parametrize("consumed", [0, 1, 3])
+@pytest.mark.parametrize("limit", [-1, 0, 1, 3, 20])
+def test_byte_snapshot_preserves_queue_and_view_ownership(segment_size, consumed, limit):
+    channel = ChannelBuffer(segment_size, 12, 24, 48)
+    payload = b"abcdefghij"
+    channel.append(payload)
+    held = channel.peek_views()
+    channel.consume(consumed)
+    references = [view.owner.references for view in held]
+    result = channel.peek_bytes(limit)
+    expected = payload[consumed:] if limit < 0 else payload[consumed:consumed + limit]
+    assert result == expected
+    assert len(channel) == len(payload) - consumed
+    assert [view.owner.references for view in held] == references
+    channel.close()
+    assert result == expected
+    assert b"".join(view.to_bytes() for view in held) == payload
+    for view in held:
+        view.release()
+
+
+def test_view_byte_copy_checks_its_own_range():
+    owner = BufferSegment(12)
+    owner.write(b"abcdefghij")
+    view = owner.view(2, 5)
+    assert view.to_bytes(1, 3) == b"def"
+    assert view.to_bytes(5) == b""
+    for offset, length in [(-1, 1), (6, 0), (4, 2)]:
+        with pytest.raises(ValueError):
+            view.to_bytes(offset, length)
+    assert owner.references == 2
+    view.release()
+    with pytest.raises(BufferReleasedError):
+        view.to_bytes()
+    owner.release()
+
+
+@pytest.mark.parametrize("source", [b"a\x00\xffbcdef", bytearray(b"a\x00\xffbcdef")])
+@pytest.mark.parametrize("offset,length,capacity", [(0, -1, 9), (1, 5, 3), (7, 0, 2)])
+def test_segment_bulk_copy_keeps_capacity_and_exact_bytes(source, offset, length, capacity):
+    owner = BufferSegment(capacity)
+    requested = len(source) - offset if length < 0 else length
+    count = min(requested, capacity)
+    assert owner.write(source, offset, length) == count
+    assert owner.end == count and len(owner.data) == capacity
+    assert bytes(owner.data[:count]) == bytes(source[offset:offset + count])
+    assert bytes(owner.data[count:]) == b"\x00" * (capacity - count)
+    owner.release()
+
+
+def test_segment_self_copy_keeps_forward_indexing_semantics():
+    owner = BufferSegment(8)
+    owner.write(b"ab")
+    assert owner.write(owner.data, 0, 6) == 6
+    assert owner.data == bytearray(b"abababab")
+    owner.release()
+
+
+def test_segment_custom_source_keeps_integer_index_calls():
+    class Indexed:
+        def __init__(self):
+            self.indices = []
+        def __len__(self):
+            return 3
+        def __getitem__(self, index):
+            assert type(index) is int
+            self.indices.append(index)
+            return 65 + index
+    source = Indexed()
+    owner = BufferSegment(4)
+    assert owner.write(source, 1, 2) == 2
+    assert source.indices == [1, 2]
+    assert owner.data == bytearray(b"BC\x00\x00")
+    owner.release()
+
+
+@pytest.mark.parametrize("consumed", [0, 2, 6])
+@pytest.mark.parametrize("limit", [-1, 0, 3, 20])
+def test_exact_bytes_within_one_segment_are_retained_without_copy(consumed, limit):
+    channel = ChannelBuffer(8, 12, 24, 48)
+    payload = b"ab\x00\xffcdef"
+    assert channel.append(payload) == BACKPRESSURE_NONE
+    assert len(channel) == len(payload)
+    held = channel.peek_views()
+    owner = held[0].owner
+    assert owner.frozen is payload and owner.references == 2
+    if consumed == 0 and limit < 0:
+        assert channel.peek_bytes() is payload
+    channel.consume(consumed)
+    expected = payload[consumed:] if limit < 0 else payload[consumed:consumed + limit]
+    assert channel.peek_bytes(limit) == expected
+    assert len(channel) == len(payload) - consumed
+    channel.close()
+    assert owner.references == 1 and not owner.released
+    assert held[0].to_bytes() == payload and held[0].to_bytes(3, 2) == payload[3:5]
+    assert held[0].release() == 1
+    assert owner.released and owner.frozen is None
+
+
+def test_adopted_and_copied_appends_keep_fifo_order_and_watermarks():
+    channel = ChannelBuffer(4, 3, 6, 32)
+    mutable = bytearray(b"xyz")
+    assert channel.append(b"ab") == BACKPRESSURE_NONE
+    assert channel.append(mutable) == BACKPRESSURE_NONE
+    mutable[0] = 33
+    assert channel.append(b"0123456789") == BACKPRESSURE_HIGH
+    assert channel.read(4) == b"abxy"
+    assert channel.read() == b"z0123456789"
+    assert len(channel) == 0
+
+
+def test_adopted_segment_storage_is_read_only_and_exact_bytes_only():
+    owner = BufferSegment(1, b"abc")
+    assert (owner.capacity, owner.readable_bytes(), owner.writable_bytes()) == (3, 3, 0)
+    with pytest.raises(ValueError):
+        owner.write(b"d")
+    assert owner.view(1, 2).to_bytes() == b"bc"
+    for invalid in (bytearray(b"abc"), b""):
+        with pytest.raises((TypeError, ValueError)):
+            BufferSegment(4, invalid)

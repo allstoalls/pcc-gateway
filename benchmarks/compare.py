@@ -22,8 +22,14 @@ import tempfile
 
 try:
     from .processes import run_command
+    from .protocol import WORKLOAD_SCOPE, validate_measurement
+    from .resource_usage import (SCOPE as LINUX_RESOURCE_SCOPE, linux_timer_identity,
+                                 load_metrics, timed_command as linux_timed_command)
 except ImportError:
     from processes import run_command
+    from protocol import WORKLOAD_SCOPE, validate_measurement
+    from resource_usage import (SCOPE as LINUX_RESOURCE_SCOPE, linux_timer_identity,
+                                load_metrics, timed_command as linux_timed_command)
 import time
 
 
@@ -49,7 +55,21 @@ def git(*args, cwd=ROOT):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def git_source_identity(root):
+    """An export or failed Git query must never be labeled a clean commit."""
+    root = Path(root).resolve()
+    top = git("rev-parse", "--show-toplevel", cwd=root)
+    if top is None or Path(top).resolve() != root:
+        return {"commit": None, "tree": None, "dirty": None, "status": "unavailable"}
+    status = git("status", "--porcelain", "--untracked-files=all", cwd=root)
+    commit = git("rev-parse", "HEAD", cwd=root)
+    tree = git("rev-parse", "HEAD^{tree}", cwd=root)
+    return {"commit": commit, "tree": tree, "dirty": None if status is None else bool(status),
+            "status": "recorded" if None not in (commit, tree, status) else "unavailable"}
+
+
 def percentile(values, fraction):
+    """Linearly interpolate at (n - 1) * fraction, retaining sample units."""
     ordered = sorted(values)
     index = (len(ordered) - 1) * fraction
     lower = math.floor(index)
@@ -73,8 +93,8 @@ def save(path, report):
             temporary.unlink(missing_ok=True)
 
 
-def compile_arm(label, compiler, source, output, log, *, env, report, report_path):
-    command = [compiler, "--backend", "self", "--python-libpython", "off",
+def compile_arm(label, compiler, source, output, log, *, env, report, report_path, compiler_args=()):
+    command = [compiler, *compiler_args, "--backend", "self", "--python-libpython", "off",
                "--ir-scaffold", "on", str(source), "-o", str(output)]
     row = {
         "path": compiler, "sha256": digest(compiler), "command": command,
@@ -97,6 +117,14 @@ def compile_arm(label, compiler, source, output, log, *, env, report, report_pat
             if "libpython" in linkage.lower() or "libllvm" in linkage.lower():
                 raise RuntimeError(label + " unexpectedly links an external compiler/Python runtime")
             row["dynamic_dependencies"] = linkage.splitlines()[1:]
+        elif sys.platform == "linux":
+            # Inspect ELF metadata without executing the artifact via ldd.
+            linkage = subprocess.check_output(["readelf", "-d", str(output)], text=True, timeout=10)
+            dependencies = re.findall(r"\(NEEDED\).*?\[(.*?)\]", linkage)
+            if any("libpython" in item.lower() or "libllvm" in item.lower() for item in dependencies):
+                raise RuntimeError(label + " unexpectedly links an external compiler/Python runtime")
+            row["dynamic_dependencies"] = dependencies
+            row["dynamic_dependency_inspector"] = "readelf -d"
         row["status"] = "COMPILED"
     except BaseException as exc:
         row["status"] = "TIMEOUT" if isinstance(exc, subprocess.TimeoutExpired) else "FAILED"
@@ -144,8 +172,8 @@ def write_markdown(path, report):
         "QPS is the median of repeated runs; percentiles pool measured requests.",
         "Process peak RSS includes startup and warmups.",
         "",
-        "| Wait (ms) | Concurrency | Implementation | Median QPS | Min–max QPS | p50 (ms) | p95 (ms) | Peak RSS (MiB) |",
-        "|---:|---:|---|---:|---:|---:|---:|---:|",
+        "| Wait (ms) | Concurrency | Implementation | Median QPS | Min–max QPS | p50 (ms) | p95 (ms) | p99 (ms) | Peak RSS (MiB) |",
+        "|---:|---:|---|---:|---:|---:|---:|---:|---:|",
     ]
     if report.get("failure"):
         failure = report["failure"]
@@ -154,11 +182,13 @@ def write_markdown(path, report):
     for row in report["summary"]:
         rss = row.get("process_peak_rss_bytes_median")
         memory = f"{rss / 1024**2:.2f}" if rss is not None else "n/a"
+        p99 = row.get("p99_ms")
+        tail_latency = f"{p99:.3f}" if p99 is not None else "n/a"
         lines.append(
             f"| {row['delay_ms']} | {row['concurrency']} | {row['implementation']} "
             f"| {row['requests_per_second_median']:.1f} "
             f"| {row['requests_per_second_min']:.1f}–{row['requests_per_second_max']:.1f} "
-            f"| {row['p50_ms']:.3f} | {row['p95_ms']:.3f} | {memory} |"
+            f"| {row['p50_ms']:.3f} | {row['p95_ms']:.3f} | {tail_latency} | {memory} |"
         )
     lines.extend(["", f"Raw samples and provenance: [{path.name}]({path.name}).", ""])
     path.with_suffix(".md").write_text("\n".join(lines))
@@ -178,6 +208,8 @@ def main():
                         help="optional core Stage1 build receipt for this native executable")
     parser.add_argument("--include-asyncio-vthread", action="store_true",
                         help="also compare the asyncio-on-vthreads prototype and CPython gather")
+    parser.add_argument("--include-asyncio-gather", action="store_true",
+                        help="also run CPython gather, without compiling the diagnostic prototype")
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--zero-delay-requests", type=int, default=5000,
                         help="minimum requests per run when delay=0")
@@ -221,18 +253,21 @@ def main():
             raise
 
 
-def compare(args, core, concurrencies, delays, parser):
-    build = ROOT / "benchmarks/build" / args.output.stem
+def compare(args, core, concurrencies, delays, parser, *, environment=None, artifact_validator=None,
+            pending_completion=False):
+    build = getattr(args, "build_dir", None) or ROOT / "benchmarks/build" / args.output.stem
     build.mkdir(parents=True, exist_ok=False)
-    env = dict(os.environ)
+    env = dict(os.environ if environment is None else environment)
     env.pop("LC_ALL", None)
     env.pop("PCC_PACKAGE_SITE", None)
     compiler_source = args.compiler_source.resolve() if args.compiler_source else core
     if args.compiler_source:
         env.update(PYTHONPATH=str(compiler_source), PCC_SOURCE_ROOT=str(compiler_source),
                    PCC_REPO_ROOT=str(compiler_source))
-    env.update(PCC_GC_BACKEND="0", PCC_WITH_THREADS="0", PCC_RUNTIME_HIGH="py",
-               PCC_DISABLE_BULK_GENERATOR_FRAME_INIT="1")
+    env.update(PCC_GC_BACKEND="0", PCC_WITH_THREADS="1",
+               PCC_REFCOUNT_KIND="atomic", PCC_RUNTIME_HIGH="py")
+    if environment is None:
+        env["PCC_DISABLE_BULK_GENERATOR_FRAME_INIT"] = "1"
     if args.runtime_archive:
         env.update(PCC_RUNTIME_ARCHIVE=str(args.runtime_archive.resolve()),
                    PCC_RUNTIME_CC="/usr/bin/false")
@@ -241,6 +276,16 @@ def compare(args, core, concurrencies, delays, parser):
         cpu_model = subprocess.check_output(
             ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=10
         ).strip()
+    elif sys.platform == "linux":
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+    gateway_identity = git_source_identity(ROOT)
+    core_identity = git_source_identity(core)
     report = {
         "schema": "pcc-gateway.asyncio-comparison.v1",
         "started_utc": datetime.now(timezone.utc).isoformat(),
@@ -250,33 +295,47 @@ def compare(args, core, concurrencies, delays, parser):
         "machine": platform.machine(),
         "cpu_model": cpu_model,
         "cpu_count": os.cpu_count(),
+        "process_cpu_count": os.process_cpu_count(),
+        "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "python_version": sys.version,
         "python_executable": sys.executable,
+        "python_executable_sha256": digest(sys.executable),
         "compiler_source": str(compiler_source),
         "compiler_source_sha256": source_tree_digest(compiler_source),
+        "compiler_source_digest_scope": "pcc/**/*.py only; not a full build-source receipt",
+        "compiler_source_git": git_source_identity(compiler_source),
         "load_average_start": os.getloadavg() if hasattr(os, "getloadavg") else None,
-        "gateway_commit": git("rev-parse", "HEAD"),
-        "gateway_dirty": bool(git("status", "--porcelain")),
-        "core_commit": git("rev-parse", "HEAD", cwd=core),
-        "core_dirty": bool(git("status", "--porcelain", cwd=core)),
+        "gateway_commit": gateway_identity["commit"],
+        "gateway_dirty": gateway_identity["dirty"],
+        "gateway_git": gateway_identity,
+        "core_commit": core_identity["commit"],
+        "core_dirty": core_identity["dirty"],
+        "core_git": core_identity,
         "core_diff_sha256": hashlib.sha256(
             (git("diff", "HEAD", "--", "pcc", cwd=core) or "").encode()
         ).hexdigest(),
         "sources": {str(path.relative_to(ROOT)): digest(path)
                     for path in sorted([
                         ROOT / "benchmark_native.py", ROOT / "benchmark_asyncio.py", Path(__file__).resolve(),
-                        ROOT / "benchmarks/processes.py",
+                        ROOT / "benchmarks/processes.py", ROOT / "benchmarks/protocol.py",
+                        ROOT / "benchmarks/resource_usage.py",
                         *ROOT.glob("pcc_gateway/**/*.py")])},
         "workload": "Two child waits, TaskScope/TaskGroup barrier, identical sorted JSON bytes; no HTTP/socket I/O",
+        "measurement_scope": WORKLOAD_SCOPE,
+        "native_source_qualification": "not established by this legacy comparison; use the strict CI native admission gate",
         "optimization_environment": {key: env.get(key) for key in (
-            "PCC_GC_BACKEND", "PCC_WITH_THREADS", "PCC_RUNTIME_HIGH",
+            "PCC_GC_BACKEND", "PCC_WITH_THREADS", "PCC_REFCOUNT_KIND", "PCC_RUNTIME_HIGH",
             "PCC_DISABLE_BULK_GENERATOR_FRAME_INIT", "PCC_GENERATOR_FIRST_ENTRY_INIT",
             "PCC_FAST_COMPLETED_CONTINUATIONS", "PCC_DIRECT_GENERATOR_TASKS",
             "PCC_KNOWN_OBJECT_REFS", "PCC_PYTHON_IR_PASSES",
+            "PCC_NO_AUTO_PCC1", "PYTHONPATH", "PCC_SOURCE_ROOT", "PCC_REPO_ROOT",
+            "PCC_RUNTIME_ARCHIVE", "PCC_RUNTIME_CC",
             "PCC_DIRECT_INDEXED_KERNEL_CAPTURE", "PCC_DIRECT_INDEXED_KERNEL_EMIT",
             "PCC_DIRECT_INDEXED_NATIVE_OBJECT")},
         "warmup_batches": 2,
-        "memory_scope": "Darwin /usr/bin/time per-process peak RSS, including startup and warmups",
+        "memory_scope": ("Darwin /usr/bin/time per-process peak RSS, including startup and warmups"
+                         if sys.platform == "darwin" else LINUX_RESOURCE_SCOPE
+                         if sys.platform == "linux" else "unavailable: no process resource collector on this platform"),
         "rounds": args.rounds,
         "zero_delay_requests": args.zero_delay_requests,
         "repeats": args.repeats,
@@ -295,15 +354,25 @@ def compare(args, core, concurrencies, delays, parser):
         if not args.pcc1_binary or receipt.get("compiler_sha256") != digest(args.pcc1_binary):
             parser.error("--pcc1-receipt must match --pcc1-binary")
         report["pcc1_receipt"] = {
-            key: receipt[key] for key in (
+            "path": str(args.pcc1_receipt.resolve()), "sha256": digest(args.pcc1_receipt),
+            **{key: receipt[key] for key in (
                 "schema", "status", "compiler_sha256", "runtime_bundle_sha256",
                 "source_manifest_sha256",
-            )
+            )}
         }
     save(args.output, report)
     args.output.with_suffix(".md").write_text("Comparison in progress; no complete results yet.\n")
+    if sys.platform == "linux":
+        report["resource_observer"] = linux_timer_identity()
+        # GNU time's numeric fields must be JSON numbers in every locale.
+        env["LC_NUMERIC"] = "C"
+        save(args.output, report)
     commands = {"asyncio": [sys.executable, str(ROOT / "benchmark_asyncio.py")]}
     workloads = [("", ROOT / "benchmark_native.py")]
+    if getattr(args, "include_asyncio_gather", False) and not args.include_asyncio_vthread:
+        gather = ROOT / "benchmark_asyncio_gather.py"
+        commands["asyncio-gather"] = [sys.executable, str(gather)]
+        report["sources"][str(gather.relative_to(ROOT))] = digest(gather)
     if args.include_asyncio_vthread:
         prototype = ROOT / "benchmarks/prototypes/benchmark_asyncio_gather_vthread.py"
         adapter = ROOT / "benchmarks/prototypes/asyncio_vthread.py"
@@ -321,7 +390,7 @@ def compare(args, core, concurrencies, delays, parser):
     # it is asked to compile cannot build this package at all, and refusing to
     # produce the host-pcc/asyncio sweep because of it loses the measurement
     # that is available.  The omission is recorded in the report.
-    arms = [("host-pcc", args.pcc)]
+    arms = [("host-pcc", args.pcc)] if args.pcc else []
     if str(args.pcc1 or "").strip().lower() not in ("", "none", "skip"):
         arms.append(("pcc1", args.pcc1))
     else:
@@ -337,6 +406,9 @@ def compare(args, core, concurrencies, delays, parser):
                 label, compiler, source, output, log,
                 env=env, report=report, report_path=args.output,
             )
+            if artifact_validator is not None:
+                report["compilers"][label]["dependencies"] = artifact_validator(output)
+                save(args.output, report)
 
     labels = list(commands)
     for delay in delays:
@@ -352,6 +424,11 @@ def compare(args, core, concurrencies, delays, parser):
                     command = commands[label] + [str(concurrency), str(delay), str(rounds)]
                     timed_command = (["/usr/bin/time", "-lp", *command]
                                      if sys.platform == "darwin" else command)
+                    resource_path = None
+                    if sys.platform == "linux":
+                        resource_path = build / f"{label}-c{concurrency}-d{delay}-r{repetition}.resources.json"
+                        timed_command = linux_timed_command(command, resource_path,
+                                                            report["resource_observer"])
                     report["active_run"] = {"implementation": label, "command": timed_command,
                                             "concurrency": concurrency, "delay_ms": delay,
                                             "repetition": repetition, "rounds": rounds}
@@ -361,20 +438,23 @@ def compare(args, core, concurrencies, delays, parser):
                     if ran.returncode:
                         raise RuntimeError(f"{label} failed ({ran.returncode}): {ran.stdout}\n{ran.stderr}")
                     measured = json.loads(ran.stdout)
-                    expected_count = concurrency * rounds
-                    samples = measured["latencies_ms"]
-                    if (measured["requests"] != expected_count or len(samples) != expected_count
-                            or measured["warmup_requests"] != concurrency * 2
-                            or measured["concurrency"] != concurrency or measured["delay_ms"] != delay
-                            or measured["rounds"] != rounds
-                            or not math.isfinite(measured["elapsed_ms"]) or measured["elapsed_ms"] <= 0
-                            or not all(math.isfinite(value) and value >= max(0, delay - 2)
-                                       for value in samples)
-                            or measured["elapsed_ms"] < rounds * max(0, delay - 2)):
-                        raise RuntimeError(f"invalid/incomplete {label} measurements: {measured}")
+                    try:
+                        validate_measurement(measured, concurrency=concurrency,
+                                             delay_ms=delay, rounds=rounds)
+                    except ValueError as exc:
+                        raise RuntimeError(f"invalid/incomplete {label} measurements: {exc}") from exc
                     measured.update(implementation=label, repetition=repetition)
                     measured["load_average"] = os.getloadavg() if hasattr(os, "getloadavg") else None
-                    measured.update(process_metrics(ran.stderr))
+                    if resource_path is None:
+                        measured.update(process_metrics(ran.stderr))
+                    else:
+                        try:
+                            measured.update(load_metrics(resource_path, command, returncode=ran.returncode))
+                        except (OSError, ValueError) as exc:
+                            raise RuntimeError(f"invalid/incomplete {label} resources: {exc}") from exc
+                        measured["resource_receipt"] = {"path": str(resource_path),
+                                                        "sha256": digest(resource_path),
+                                                        "command": command}
                     report["runs"].append(measured)
                     report.pop("active_run", None)
                     save(args.output, report)
@@ -390,6 +470,7 @@ def compare(args, core, concurrencies, delays, parser):
                     "requests_per_second_median": statistics.median(rates),
                     "requests_per_second_min": min(rates), "requests_per_second_max": max(rates),
                     "p50_ms": percentile(samples, .5), "p95_ms": percentile(samples, .95),
+                    "p99_ms": percentile(samples, .99),
                 }
                 rss = [row["process_peak_rss_bytes"] for row in rows
                        if "process_peak_rss_bytes" in row]
@@ -403,9 +484,29 @@ def compare(args, core, concurrencies, delays, parser):
             raise RuntimeError("workload or runner source changed during comparison: " + path)
     if args.runtime_archive and digest(args.runtime_archive) != report["application_runtime"]["sha256"]:
         raise RuntimeError("application runtime changed during comparison")
+    for row in report["runs"]:
+        resource = row.get("resource_receipt")
+        if resource and digest(resource["path"]) != resource["sha256"]:
+            raise RuntimeError("command resource receipt changed during comparison")
+    observer = report.get("resource_observer")
+    if observer and digest(observer["path"]) != observer["sha256"]:
+        raise RuntimeError("resource observer changed during comparison")
+    identities = [(sys.executable, report["python_executable_sha256"])]
+    for row in report["compilers"].values():
+        # A strict adapter may record its own artifact evidence instead.
+        if {"path", "sha256", "command", "artifact_sha256"} <= set(row):
+            identities.extend([(row["path"], row["sha256"]),
+                               (row["command"][-1], row["artifact_sha256"])])
+    if args.pcc1_binary:
+        identities.append((args.pcc1_binary, report["pcc1_binary"]["sha256"]))
+    if args.pcc1_receipt:
+        identities.append((args.pcc1_receipt, report["pcc1_receipt"]["sha256"]))
+    for path, original in identities:
+        if digest(path) != original:
+            raise RuntimeError("compiler/interpreter/artifact changed during comparison: " + str(path))
     report["load_average_end"] = os.getloadavg() if hasattr(os, "getloadavg") else None
-    report["complete"] = True
-    report["status"] = "COMPLETE"
+    report["complete"] = not pending_completion
+    report["status"] = "PENDING_PROCESS_CLEANUP" if pending_completion else "COMPLETE"
     save(args.output, report)
     write_markdown(args.output, report)
     print(f"Saved {args.output}", flush=True)
