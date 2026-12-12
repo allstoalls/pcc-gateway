@@ -6,7 +6,7 @@ Build a native HTTP gateway and declarative web framework whose ordinary
 application code uses pcc virtual threads and structured concurrency. Own the
 HTTP, routing, proxy, streaming and lifecycle behavior in `pcc_gateway`;
 complete reusable compiler/runtime capabilities in pcc. Performance must retain
-request semantics, child-task cleanup and all five GC contracts.
+request semantics, child-task cleanup and object lifetimes.
 
 [Core Intent](../pcc/docs/project-intent.md) and
 [compiler contracts](../pcc/docs/compiler-contract.md) define the shared target:
@@ -17,6 +17,7 @@ Platform ABI and explicitly named application providers are separate boundaries.
 
 ## Work from source and fix the right owner
 
+- For cross-project work, read the coordinating workspace's `AGENTS.md` when available.
 - Start with current code, effective options, tests and `git status --short`.
   Historical reports locate experiments; verify their revision and artifacts
   before adopting a conclusion. Do not preload the compiler's whole knowledge base.
@@ -41,9 +42,10 @@ Platform ABI and explicitly named application providers are separate boundaries.
 - Keep TLS at the declared provider ABI. Record the provider/artifact used and
   verify real HTTPS separately; never replace it silently with plaintext or
   Python ssl. Provider code must not take over scheduling or socket ownership.
-- Shared runtime/ownership changes require the relevant GC0–4 and failure-cleanup
-  gates in core as well as the gateway reproducer. Host models, native handlers,
-  live HTTP and live HTTPS are distinct validation scopes.
+- Shared runtime/ownership changes require relevant reference-counting,
+  cycle-collection and failure-cleanup tests in core plus the gateway reproducer.
+  Host models, native handlers, live HTTP and live HTTPS are distinct
+  validation scopes.
 
 ## Development and validation
 
@@ -54,8 +56,9 @@ Platform ABI and explicitly named application providers are separate boundaries.
   Status questions and interruptions do not reset this checkpoint. Use observed
   quota data; never claim to monitor a reading that is unavailable.
 - The adjacent `../pcc` checkout is selected by `pyproject.toml`. Use
-  `env -u LC_ALL uv run ...`; keep `.python-version` aligned with core and the
-  asyncio baseline (3.15.0rc1). uv/dev tools are not native compiler dependencies.
+  `env -u LC_ALL uv run ...` with the checked-in `.python-version`. Check
+  core's pin separately and match the [asyncio baseline](benchmarks/README.md)
+  for comparisons. Development tools are separate from native dependencies.
 - Use the qualified `pcc1` on PATH (`~/.local/bin/pcc1` normally); keep experimental
   binaries isolated. Tests accept `PCC_TEST_PCC1` for a candidate and `PCC_TEST_PCC`
   for the host entry. A cached/installed name alone does not prove source identity.
