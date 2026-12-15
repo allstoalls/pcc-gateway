@@ -636,7 +636,8 @@ _REASONS = {
 }
 
 
-def _validate_output_header(name: str, value: str) -> None:
+def _append_output_header(output: bytearray, name: str, value: str, trailer: bool) -> None:
+    """Write the exact octets checked here, including for string subclasses."""
     try:
         name_bytes = name.encode("utf-8")
         value_bytes = _latin1_bytes(value)
@@ -644,6 +645,20 @@ def _validate_output_header(name: str, value: str) -> None:
         raise Http1Error(500, "bad-response-header", "response header encoding rejected") from error
     if not _is_token(name_bytes) or _contains_bad_value_byte(value_bytes):
         raise Http1Error(500, "bad-response-header", "unsafe response header rejected")
+    lower = name_bytes.lower()
+    framing = lower in (b"content-length", b"transfer-encoding", b"connection")
+    if trailer and (framing or lower == b"host"):
+        raise Http1Error(500, "bad-response-trailer", "framing field in response trailer")
+    if framing:
+        raise Http1Error(
+            500,
+            "response-framing-owned",
+            "response framing headers belong to the gateway encoder",
+        )
+    output.extend(name_bytes)
+    output.extend(b": ")
+    output.extend(value_bytes)
+    output.extend(b"\r\n")
 
 
 class Http1ResponseEncoder:
@@ -662,18 +677,7 @@ class Http1ResponseEncoder:
         reason = _REASONS.get(status, "")
         output = bytearray(("HTTP/1.1 " + str(status) + " " + reason + "\r\n").encode("utf-8"))
         for name, value in headers:
-            _validate_output_header(name, value)
-            lower = name.lower()
-            if lower in ("content-length", "transfer-encoding", "connection"):
-                raise Http1Error(
-                    500,
-                    "response-framing-owned",
-                    "response framing headers belong to the gateway encoder",
-                )
-            output.extend(name.encode("utf-8"))
-            output.extend(b": ")
-            output.extend(_latin1_bytes(value))
-            output.extend(b"\r\n")
+            _append_output_header(output, name, value, False)
         if content_length >= 0:
             output.extend(("Content-Length: " + str(content_length) + "\r\n").encode("utf-8"))
         if chunked:
@@ -693,17 +697,6 @@ class Http1ResponseEncoder:
             trailers = []
         output = bytearray(b"0\r\n")
         for name, value in trailers:
-            _validate_output_header(name, value)
-            if name.lower() in (
-                "content-length",
-                "transfer-encoding",
-                "connection",
-                "host",
-            ):
-                raise Http1Error(500, "bad-response-trailer", "framing field in response trailer")
-            output.extend(name.encode("utf-8"))
-            output.extend(b": ")
-            output.extend(_latin1_bytes(value))
-            output.extend(b"\r\n")
+            _append_output_header(output, name, value, True)
         output.extend(b"\r\n")
         return bytes(output)

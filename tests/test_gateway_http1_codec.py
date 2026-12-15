@@ -325,6 +325,36 @@ def test_limits_fire_before_unbounded_buffering() -> None:
         raise AssertionError("oversized headers were buffered")
 
 
+@pytest.mark.parametrize("trailer", [False, True])
+def test_response_fields_write_the_checked_bytes_once(trailer):
+    class Once(str):
+        def encode(self, encoding="utf-8", errors="strict"):
+            assert not hasattr(self, "encoded")
+            self.encoded = True
+            return super().encode(encoding, errors)
+
+    encoder = Http1ResponseEncoder()
+    fields = [(Once("X-Label"), Once("café"))]
+    result = encoder.end_chunks(fields) if trailer else encoder.head(200, fields)
+    assert result.endswith(b"X-Label: caf\xe9\r\n\r\n")
+
+
+@pytest.mark.parametrize("trailer", [False, True])
+def test_response_framing_uses_the_encoded_field_name(trailer):
+    class Label(str):
+        def encode(self, encoding="utf-8", errors="strict"):
+            return b"Content-Length"
+
+    encoder = Http1ResponseEncoder()
+    fields = [(Label("X-Label"), "10")]
+    with pytest.raises(Http1Error) as caught:
+        if trailer:
+            encoder.end_chunks(fields)
+        else:
+            encoder.head(200, fields)
+    assert caught.value.code == ("bad-response-trailer" if trailer else "response-framing-owned")
+
+
 def test_response_encoder_owns_framing_and_rejects_injection() -> None:
     encoder = Http1ResponseEncoder()
     assert encoder.head(200, [("Content-Type", "text/plain")], 2).endswith(

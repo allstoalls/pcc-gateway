@@ -936,19 +936,15 @@ class GatewayConnection:
         )
         status_without_body = content_length_forbidden or response.status == 304
         is_head = request.method == "HEAD"
-        output = bytearray(b"")
         if response.streaming:
             stream_has_wire_body = not status_without_body and not is_head
-            output.extend(
-                self.encoder.head(
-                    response.status,
-                    headers,
-                    content_length=-1,
-                    chunked=stream_has_wire_body,
-                    keep_alive=keep_alive,
-                )
+            return self.encoder.head(
+                response.status,
+                headers,
+                content_length=-1,
+                chunked=stream_has_wire_body,
+                keep_alive=keep_alive,
             )
-            return bytes(output)
 
         body = response.body
         if isinstance(body, str):
@@ -958,18 +954,16 @@ class GatewayConnection:
         content_length = len(body)
         if content_length_forbidden:
             content_length = -1
-        output.extend(
-            self.encoder.head(
-                response.status,
-                headers,
-                content_length=content_length,
-                chunked=False,
-                keep_alive=keep_alive,
-            )
+        head = self.encoder.head(
+            response.status,
+            headers,
+            content_length=content_length,
+            chunked=False,
+            keep_alive=keep_alive,
         )
-        if not status_without_body and not is_head:
-            output.extend(body)
-        return bytes(output)
+        if status_without_body or is_head or content_length == 0:
+            return head
+        return b"".join((head, body))
 
     def _complete_local_handler_response(self, request, response) -> None:
         """Publish one joined local child result and retire its admission."""
