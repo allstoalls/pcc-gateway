@@ -53,6 +53,49 @@ checks both build receipts and binary identities, and alternates arm order.
 Use an even repeat count for balanced ordering; this mode does not produce an
 aiohttp comparison.
 
+## Controlled route trials
+
+`benchmarks.web_trials` screens one gateway change on macOS with the
+PCC optimization trial driver. Build the base, an independent copy of
+that base and a trial using the same compiler and threaded archive.
+Keep the corresponding source directories with each binary. The adapter
+checks the application and package contents, the declared change and
+the pinned upstream server digest. Retain the build receipts separately
+to establish which compiler produced each executable.
+
+From this checkout, set `PCC_ROOT` to the PCC checkout containing
+`scripts/pcc_optimization_trials.py`. Set `OUT` to a fresh directory.
+Install wrk and supply the original aiohttp environment from the
+same-Mac comparison. For a route dispatch change run
+
+```sh
+mkdir "$OUT"
+env -u LC_ALL uv run python "$PCC_ROOT/scripts/run_process_tree_sample.py" \
+  --cwd "$PWD" --no-performance-lock --timeout 2400 --auto-tree-rss-ceiling-bytes 2147483648 \
+  --stdout "$OUT/stdout" --stderr "$OUT/stderr" --result "$OUT/guard.json" --samples "$OUT/rss.tsv" \
+  -- env PYTHONPATH="$PWD:$PCC_ROOT" "$PWD/.venv/bin/python" -m benchmarks.web_trials \
+  --workers 1 --route post --seconds 3 --factor "Defer local routing until dispatch" \
+  --change pcc_gateway/web/app.py --base "$BASE/server" --base-source "$BASE/source" \
+  --trial "$TRIAL/server" --trial-source "$TRIAL/source" \
+  --control "$CONTROL/server" --control-source "$CONTROL/source" \
+  --compiler "$PCC1" --runtime "$ARCHIVE" --python "$AIO_PYTHON" --aiohttp "$UPSTREAM_SERVER" \
+  --output "$OUT/study"
+```
+
+The inner trial driver owns the shared lock during each group. Run
+`--route root`, `--route id` and `--route post` separately, with 1 and
+4 processes on distinct ports. Each server runs one carrier or one
+asyncio loop. Four wrk clients use 16 persistent connections each and
+verify every status and body. Server startup, dynamic-ID checks, connection
+recycling and warmup precede timing. QPS covers client launch through
+last completion. CPU per request uses server process deltas. RSS sums the
+live server snapshots at the end. The largest client p99 is reported.
+
+Check `study/report.json` for CPU windows, exclusions, pair wins, control
+noise and the independent aiohttp ratio. Repeat with `--replay` pointing
+to that file in a fresh output directory. Use the original full upstream
+comparison for qualification beyond this 64-connection screen.
+
 ## Linux Docker comparison
 
 Both server images use the same resolved `python:3.14-slim` base
