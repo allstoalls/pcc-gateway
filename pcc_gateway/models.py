@@ -97,13 +97,14 @@ class BodyStream:
         self.cancelled = False
         self.closed = False
         self._lock: Lock = threading.Lock()
-        self._data_ready: Event = threading.Event()
-        self._space_ready: Event = threading.Event()
-        self._space_ready.set()
+        # Only a blocking wait needs an event. Install it while testing the
+        # predicate under _lock. The slot stays stable for the stream lifetime.
+        self._data_ready: Event | None = None
+        self._space_ready: Event | None = None
 
     def feed(self, data) -> bool:
         """Retain one parser-owned chunk and report high-water backpressure."""
-        accepted = False
+        notify = None
         self._lock.acquire()
         try:
             if self.ended or self.cancelled or self.closed:
@@ -118,24 +119,27 @@ class BodyStream:
                     self.chunks.append(data)
                 self.received += data_len
                 self.queued_bytes += data_len
-                accepted = True
+                notify = self._data_ready
                 if self.queued_bytes >= self.high_watermark:
                     self.backpressured = True
-                    self._space_ready.clear()
         finally:
             self._lock.release()
-        if accepted:
-            self._data_ready.set()
+        if notify is not None:
+            notify.set()
         return self.backpressured
 
     def finish(self) -> None:
         self._lock.acquire()
         try:
             self.ended = True
+            data_ready = self._data_ready
+            space_ready = self._space_ready
         finally:
             self._lock.release()
-        self._data_ready.set()
-        self._space_ready.set()
+        if data_ready is not None:
+            data_ready.set()
+        if space_ready is not None:
+            space_ready.set()
 
     def cancel(self) -> None:
         retained = []
@@ -147,10 +151,14 @@ class BodyStream:
             self.read_index = 0
             self.queued_bytes = 0
             self.backpressured = False
+            data_ready = self._data_ready
+            space_ready = self._space_ready
         finally:
             self._lock.release()
-        self._data_ready.set()
-        self._space_ready.set()
+        if data_ready is not None:
+            data_ready.set()
+        if space_ready is not None:
+            space_ready.set()
         for chunk in retained:
             if isinstance(chunk, BufferView) and not chunk.released:
                 chunk.release()
@@ -159,7 +167,7 @@ class BodyStream:
         """Read in FIFO order; a native streaming reader parks when empty."""
         while True:
             chunk = None
-            wake_space = False
+            wake_space = None
             should_wait = False
             self._lock.acquire()
             try:
@@ -187,7 +195,7 @@ class BodyStream:
                         and self.queued_bytes <= self.low_watermark
                     ):
                         self.backpressured = False
-                        wake_space = True
+                        wake_space = self._space_ready
                 elif self.ended or self.closed:
                     return None
                 elif not self.streaming:
@@ -196,15 +204,18 @@ class BodyStream:
                     # Clear under the state lock.  feed/finish/cancel acquire
                     # the same lock before set(), so no wake can be lost in the
                     # clear-to-wait handoff.
-                    self._data_ready.clear()
+                    if self._data_ready is None:
+                        self._data_ready = threading.Event()
+                    else:
+                        self._data_ready.clear()
                     should_wait = True
             finally:
                 self._lock.release()
             if should_wait:
                 self._data_ready.wait()
                 continue
-            if wake_space:
-                self._space_ready.set()
+            if wake_space is not None:
+                wake_space.set()
             if isinstance(chunk, BufferView):
                 result = chunk.to_bytes()
                 chunk.release()
@@ -241,7 +252,13 @@ class BodyStream:
                     return False
                 if not self.backpressured:
                     return True
-                self._space_ready.clear()
+                # Timed callers poll after a bounded sleep and never park
+                # on this event. Only the indefinite wait needs a wakeup.
+                if max_wait_ms < 0:
+                    if self._space_ready is None:
+                        self._space_ready = threading.Event()
+                    else:
+                        self._space_ready.clear()
                 should_wait = True
             finally:
                 self._lock.release()
@@ -313,10 +330,14 @@ class BodyStream:
             self.read_index = 0
             self.queued_bytes = 0
             self.backpressured = False
+            data_ready = self._data_ready
+            space_ready = self._space_ready
         finally:
             self._lock.release()
-        self._data_ready.set()
-        self._space_ready.set()
+        if data_ready is not None:
+            data_ready.set()
+        if space_ready is not None:
+            space_ready.set()
         while index < len(retained):
             chunk = retained[index]
             if isinstance(chunk, BufferView) and not chunk.released:

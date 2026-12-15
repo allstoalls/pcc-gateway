@@ -8,9 +8,12 @@ borrowing a host socket or making CPython own the scheduler.
 from __future__ import annotations
 
 from pathlib import Path
+import threading
+from types import SimpleNamespace
 
 import pytest
 
+import pcc_gateway.models as gateway_models
 import pcc_gateway.server as gateway_server
 import pcc.virtual_thread as virtual_thread
 from pcc_gateway.buffer import BufferSegment
@@ -234,6 +237,60 @@ def test_buffered_body_is_consumed_without_an_extra_client_read(
     assert lifecycle.metrics.get("requests_active") == 0
     generation.release()
     lifecycle.release_connection()
+
+
+def test_uncontended_body_stream_needs_no_events(monkeypatch) -> None:
+    def unexpected():
+        pytest.fail("allocated a wait event without parking")
+
+    monkeypatch.setattr(gateway_models, "threading",
+                        SimpleNamespace(Lock=threading.Lock, Event=unexpected))
+    for streaming in (True, False):
+        body = BodyStream(64, 2, 4, streaming)
+        assert body.feed(b"data")
+        assert body.wait_writable(0) is (not streaming)
+        assert body.read_chunk() == b"data"
+        assert body.wait_writable()
+        body.finish()
+        assert body.read_chunk() is None
+        body.close()
+        body.close()
+
+
+@pytest.mark.parametrize("side", ["data", "space"])
+@pytest.mark.parametrize("action", ["progress", "finish", "close", "cancel"])
+def test_first_body_wait_preserves_wake_before_park(monkeypatch, side, action):
+    body = BodyStream(64, 2, 4, True)
+    waits = []
+
+    class EarlyWake(threading.Event):
+        def wait(self, timeout=None):
+            # Inject a producer or consumer exactly between unlock and park.
+            assert not body._lock.locked()
+            assert not self.is_set()
+            waits.append(self)
+            if action != "progress":
+                getattr(body, action)()
+            elif side == "data":
+                body.feed(b"ok")
+            else:
+                assert body.read_chunk() == b"full"
+            assert super().wait(0), "missed wakeup"
+            return True
+
+    monkeypatch.setattr(gateway_models, "threading", SimpleNamespace(Event=EarlyWake))
+    for _ in range(2 if action == "progress" else 1):
+        if side == "space":
+            assert body.feed(b"full")
+            assert body.wait_writable() is (action == "progress")
+        elif action == "cancel":
+            with pytest.raises(RuntimeError, match="cancelled"):
+                body.read_chunk()
+        else:
+            assert body.read_chunk() == (b"ok" if action == "progress" else None)
+    assert len(waits) == (2 if action == "progress" else 1)
+    assert waits[0] is waits[-1]
+    body.close()
 
 
 def test_body_stream_high_low_compaction_and_consumed_bytes_are_monotonic() -> None:
