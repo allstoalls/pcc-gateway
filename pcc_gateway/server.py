@@ -1035,16 +1035,6 @@ class GatewayConnection:
         if request is None:
             raise Http1Error(400, "orphan-request-end", "request end without head")
         request.body.finish()
-        if self.pending_proxy_request is request:
-            # The streaming proxy continuation already owns request admission
-            # and will finish/release it after the upstream response.
-            return
-        if self.pending_local_request is request:
-            # RequestEnd closes the producer side and wakes read/read_chunk.
-            # The connection loop will join and publish the child response;
-            # dispatching here would invoke the handler a second time.
-            return
-
         response = None
         try:
             if not admitted:
@@ -1119,7 +1109,8 @@ class GatewayConnection:
         ):
             self.close_after_flush = True
 
-    def _handle_event(self, event) -> None:
+    def _handle_event(self, event) -> bool:
+        """Consume a codec event. Only an undispatched end needs a parking call."""
         if isinstance(event, RequestHead):
             try:
                 self._begin_request(event)
@@ -1137,9 +1128,18 @@ class GatewayConnection:
             finally:
                 event.release()
         elif isinstance(event, RequestEnd):
-            if self.current_request is not None:
-                self.current_request.trailers = list(event.trailers)
-            self._finish_request()
+            request = self.current_request
+            if request is None:
+                raise Http1Error(400, "orphan-request-end", "request end without head")
+            request.trailers = list(event.trailers)
+            if self.pending_proxy_request is not request and self.pending_local_request is not request:
+                return True
+            # The proxy or child owns the admission and the response. Close
+            # the producer here without entering the dispatch continuation.
+            self.current_request = None
+            self.current_admitted = False
+            request.body.finish()
+        return False
 
     def feed_data(self, data: bytes, max_messages: int = 0) -> int:
         """Feed one transport fragment and return its decoded event count."""
@@ -1175,7 +1175,8 @@ class GatewayConnection:
                         break
                     self.deferred_events.append(event)
                 else:
-                    self._handle_event(event)
+                    if self._handle_event(event):
+                        self._finish_request()
                     handled += 1
             if (
                 self.current_request is None
@@ -1257,7 +1258,8 @@ class GatewayConnection:
                     if isinstance(event, RequestHead):
                         self.lifecycle.release_queued_request()
                     pending_index += 1
-                    self._handle_event(event)
+                    if self._handle_event(event):
+                        self._finish_request()
         except Exception:
             try:
                 self._release_event_suffix(pending, pending_index, True)
@@ -1278,7 +1280,8 @@ class GatewayConnection:
                     isinstance(event, BodyChunk) or isinstance(event, RequestEnd)
                 ):
                     pending_index += 1
-                    self._handle_event(event)
+                    if self._handle_event(event):
+                        raise GatewayError("deferred body lost its response owner")
                     completed = self.current_request is not request
                 else:
                     self.deferred_events.append(event)
@@ -1302,7 +1305,8 @@ class GatewayConnection:
                     isinstance(event, BodyChunk) or isinstance(event, RequestEnd)
                 ):
                     pending_index += 1
-                    self._handle_event(event)
+                    if self._handle_event(event):
+                        raise GatewayError("deferred body lost its response owner")
                     completed = self.current_request is not request
                 else:
                     self.deferred_events.append(event)
@@ -1321,7 +1325,8 @@ class GatewayConnection:
         thread = self.pending_local_thread
         if request is None or thread is None:
             return False
-        self._consume_pending_local_body_events(request)
+        if self.deferred_events:
+            self._consume_pending_local_body_events(request)
         outcome = virtual_thread.outcome(thread)
         if outcome == virtual_thread.OUTCOME_PENDING:
             # RequestEnd has closed the producer and woken the handler.  There

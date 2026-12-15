@@ -177,6 +177,36 @@ def test_live_local_handler_spawns_at_head_and_joins_after_request_end(
     _release_connection(connection, lifecycle, generation)
 
 
+def test_chunked_end_finishes_child_body_without_redispatch(monkeypatch) -> None:
+    runtime = ScriptedChildRuntime()
+    runtime.install(monkeypatch)
+    connection, lifecycle, generation = _connection(
+        App(routes=(post("/", lambda request: request.read_body()),)), StreamingTransport()
+    )
+
+    def unexpected_dispatch():
+        raise AssertionError("the child already owns this request")
+
+    monkeypatch.setattr(connection, "_finish_request", unexpected_dispatch)
+    connection.feed_data(
+        b"POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"2\r\nab\r\n2\r\ncd\r\n0\r\nX-End: ok\r\n\r\n"
+        b"GET /next HTTP/1.1\r\nHost: local\r\n\r\n"
+    )
+    request = connection.pending_local_request
+    assert request is not None and len(runtime.spawned) == 1
+    connection._consume_pending_local_body_events(request)
+    assert request.trailers == [("x-end", "ok")]
+    assert request.body.read() == b"abcd"
+    assert connection.current_request is None
+    assert connection.deferred_events[0].target == "/next"
+    assert connection._drive_pending_local()
+    assert runtime.joined == [runtime.thread]
+    assert lifecycle.metrics.get("requests_active") == 0
+    assert connection.take_output().endswith(b"joined")
+    _release_connection(connection, lifecycle, generation)
+
+
 def test_buffered_body_is_consumed_without_an_extra_client_read(
     monkeypatch,
 ) -> None:
