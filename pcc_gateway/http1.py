@@ -117,23 +117,11 @@ def _contains_bad_value_byte(data: bytes) -> bool:
 
 
 def _find_double_crlf(data: bytearray, start: int = 0) -> int:
-    index = start
-    limit = len(data) - 3
-    while index < limit:
-        if (data[index] == 13 and data[index + 1] == 10
-                and data[index + 2] == 13 and data[index + 3] == 10):
-            return index
-        index += 1
-    return -1
+    return data.find(b"\r\n\r\n", start)
 
 
 def _find_crlf(data: bytearray, start: int = 0) -> int:
-    index = start
-    while index + 1 < len(data):
-        if data[index] == 13 and data[index + 1] == 10:
-            return index
-        index += 1
-    return -1
+    return data.find(b"\r\n", start)
 
 
 def _split_commas(value: str):
