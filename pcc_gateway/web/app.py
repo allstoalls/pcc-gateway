@@ -172,7 +172,10 @@ class App:
         proxy route is policy-only and can safely begin upstream backpressure
         as soon as its request head has been validated.
         """
-        if self.middleware:
+        # Without a configured upstream no route can start a proxy here.
+        # Leave local dispatch, binding errors and unavailable proxies to the
+        # regular handler, which sees the request at the time of dispatch.
+        if self.middleware or not self.upstreams:
             return None
         try:
             match = self.router.match(

@@ -167,6 +167,46 @@ def test_deterministic_404_405_and_500_mapping() -> None:
     assert b"secret" not in failed.body
 
 
+@pytest.mark.parametrize("method,target,status", [
+    ("GET", "/users/42", 200),
+    ("POST", "/users/42", 405),
+    ("GET", "/missing", 404),
+    ("GET", "/api/lookup", 503),
+])
+def test_no_upstreams_match_only_at_dispatch(monkeypatch, method, target, status):
+    app = App(routes=(get("/users/{id}", lambda req: req.path_params["id"]),
+                      proxy("/api/{path*}", "backend")))
+    request = Request(method, target)
+    calls = []
+    match = app.router.match
+
+    def counted(*args):
+        calls.append(args)
+        return match(*args)
+
+    monkeypatch.setattr(app.router, "match", counted)
+    assert app.dispatch_proxy_head(request) is None
+    assert not calls
+    assert not request.path_params
+    response = app.dispatch(request)
+    assert response.status == status
+    assert len(calls) == 1
+    if status == 200:
+        assert response.body == b"42"
+
+
+def test_proxy_head_observes_the_current_upstream_table():
+    app = App(routes=(proxy("/api/{path*}", "backend"),))
+    request = Request("POST", "/api/new")
+    assert app.dispatch_proxy_head(request) is None
+    group = UpstreamGroup("backend", (UpstreamEndpoint("127.0.0.1", 9000),))
+    app.upstreams["backend"] = group
+    plan = app.dispatch_proxy_head(request)
+    assert isinstance(plan, ProxyDispatch)
+    assert plan.upstream is group
+    assert request.path_params == {"path": "new"}
+
+
 def test_proxy_route_produces_transport_plan_not_host_network_io() -> None:
     group = UpstreamGroup("backend", (UpstreamEndpoint("127.0.0.1", 9000),))
     app = App(
