@@ -245,6 +245,40 @@ def test_successful_feed_transfers_body_chunk_owner_without_releasing(
     assert chunk.release_calls == 1
 
 
+def test_body_chunk_keeps_an_exact_immutable_payload_through_slices():
+    data = bytes(bytearray(b"\x00abc\xff"))
+    chunk = BodyChunk(data)
+    assert chunk.data is data
+    owner = chunk.view.owner
+    assert owner.references == 1 and owner.frozen is data
+    retained = chunk.view.slice(1, 3)
+    assert chunk.release() == 0
+    assert retained.to_bytes() == b"abc" and owner.references == 1
+    assert retained.release() == 1
+    assert owner.released and owner.frozen is None
+    assert chunk.release() == 0
+
+
+def test_body_chunk_keeps_copy_and_view_ownership_contracts():
+    class Payload(bytes):
+        pass
+
+    source = bytearray(b"abc")
+    for value in (source, Payload(b"abc"), b""):
+        chunk = BodyChunk(value)
+        assert chunk.view.owner.frozen is None
+        if value is source:
+            source[0] = 120
+        assert chunk.data == (b"abc" if value else b"")
+        assert chunk.release() == 1
+    original = BodyChunk(b"data")
+    view = original.view.slice()
+    second = BodyChunk(view)
+    assert second.view is view
+    assert original.release() == 0
+    assert second.data == b"data" and second.release() == 1
+
+
 def test_pipeline_resets_state_at_message_boundary() -> None:
     codec = Http1ServerCodec()
     events = codec.feed(

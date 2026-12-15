@@ -48,7 +48,13 @@ class BodyChunk:
     """One retained body view; ``data`` remains a compatibility accessor."""
 
     def __init__(self, data) -> None:
-        if hasattr(data, "to_bytes") and hasattr(data, "release"):
+        if type(data) is bytes and len(data) > 0:
+            # The parser already detached these immutable bytes from its
+            # receive buffer. Keep them alive through the retained view.
+            segment = BufferSegment(frozen=data)
+            self.view = segment.view()
+            segment.release()
+        elif hasattr(data, "to_bytes") and hasattr(data, "release"):
             self.view = data
         else:
             segment = BufferSegment(len(data) if len(data) > 0 else 1)
