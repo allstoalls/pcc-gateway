@@ -292,3 +292,65 @@ def test_adopted_segment_storage_is_read_only_and_exact_bytes_only():
     for invalid in (bytearray(b"abc"), b""):
         with pytest.raises((TypeError, ValueError)):
             BufferSegment(4, invalid)
+
+
+def test_single_payload_needs_no_view_until_shared(monkeypatch):
+    import pcc_gateway.buffer as buffer
+
+    original = buffer.BufferSegment
+    made = []
+
+    def segment(*args, **kwargs):
+        made.append(original(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(buffer, "BufferSegment", segment)
+    channel = ChannelBuffer(8, 2, 6, 10)
+    payload = b"abcdefgh"
+    for _ in range(64):
+        assert channel.append(payload) == BACKPRESSURE_HIGH
+        assert channel.peek_bytes() is payload
+        assert channel.peek_views(0) == []
+        assert channel.consume(0) == BACKPRESSURE_NONE
+        assert channel.read(3) == b"abc"
+        assert channel.peek_bytes(2) == b"de"
+        assert channel.consume(3) == BACKPRESSURE_LOW
+        assert channel.read() == b"gh"
+    assert not made
+    channel.append(payload)
+    channel.consume(3)
+    with pytest.raises(BufferLimitError):
+        channel.append(b"excess")
+    assert not made
+    first, = channel.peek_views(2)
+    assert first.owner.frozen is payload
+    assert len(made) == 1
+    assert channel.read() == b"defgh"
+    assert channel.close() == 0
+    assert first.to_bytes() == b"de"
+    assert first.release() == 1
+
+
+@pytest.mark.parametrize("source", ["immutable", "mutable", "view"])
+def test_partial_single_then_another_owner(source):
+    channel = ChannelBuffer(8, 2, 6, 16)
+    channel.append(b"abcdef")
+    channel.consume(4)
+    if source == "view":
+        segment = BufferSegment(frozen=b"12345")
+        view = segment.view(1, 3)
+        segment.release()
+        channel.append_view(view)
+        view.release()
+    elif source == "mutable":
+        data = bytearray(b"234")
+        channel.append(data)
+        data[0] = 33
+    else:
+        channel.append(b"234")
+    assert channel.read(3) == b"ef2"
+    assert channel.read() == b"34"
+    channel.append(b"next")
+    assert channel.read(2) == b"ne"
+    assert channel.close() == 1
+    assert channel.close() == len(channel) == 0

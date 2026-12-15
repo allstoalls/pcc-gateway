@@ -212,6 +212,7 @@ class ChannelBuffer:
         self.high_watermark = high_watermark
         self.max_bytes = max_bytes
         self.views = []
+        self._single = b""
         self.head = 0
         self.head_offset = 0
         self.queued_bytes = 0
@@ -233,6 +234,15 @@ class ChannelBuffer:
             return BACKPRESSURE_LOW
         return BACKPRESSURE_NONE
 
+    def _materialize_single(self) -> None:
+        # Preserve the full storage and head offset so existing slicing,
+        # reference counting and queue compaction still use one owner.
+        data = self._single
+        segment = BufferSegment(len(data), data)
+        self.views.append(segment.view(0, len(data)))
+        segment.release()
+        self._single = b""
+
     def append(self, source) -> int:
         """Copy bytes into owned segments and return a watermark transition."""
         if self.closed:
@@ -240,8 +250,17 @@ class ChannelBuffer:
         source_length = len(source)
         if self.queued_bytes + source_length > self.max_bytes:
             raise BufferLimitError("channel buffer byte limit exceeded")
-        if type(source) is bytes and 0 < source_length <= self.segment_size:
-            # One immutable segment's worth: retain it instead of copying.
+        if source_length == 0:
+            return BACKPRESSURE_NONE
+        if self._single:
+            self._materialize_single()
+        if type(source) is bytes and source_length <= self.segment_size:
+            # One immutable payload can go directly to a synchronous writer.
+            # A second append or a view request materializes its queue entry.
+            if self.head == len(self.views):
+                self._single = source
+                self.queued_bytes = source_length
+                return self._transition_after_growth()
             segment = BufferSegment(source_length, source)
             self.views.append(segment.view(0, source_length))
             segment.release()
@@ -269,12 +288,16 @@ class ChannelBuffer:
         length = len(view)
         if self.queued_bytes + length > self.max_bytes:
             raise BufferLimitError("channel buffer byte limit exceeded")
+        if self._single:
+            self._materialize_single()
         self.views.append(view.slice())
         self.queued_bytes += length
         return self._transition_after_growth()
 
     def peek_views(self, limit: int = -1):
         """Return retained views covering at most ``limit`` queued bytes."""
+        if self._single and limit != 0:
+            self._materialize_single()
         result = []
         remaining = self.queued_bytes
         if limit >= 0 and limit < remaining:
@@ -306,6 +329,11 @@ class ChannelBuffer:
             return b""
         index = self.head
         local_offset = self.head_offset
+        data = self._single
+        if data:
+            if local_offset == 0 and remaining == len(data):
+                return data
+            return data[local_offset:local_offset + remaining]
         first = self.views[index]
         if remaining <= len(first) - local_offset:
             return first.to_bytes(local_offset, remaining)
@@ -325,6 +353,14 @@ class ChannelBuffer:
         """Release consumed owners and return a low-watermark transition."""
         if length < 0 or length > self.queued_bytes:
             raise ValueError("consume length exceeds queued bytes")
+        if self._single:
+            self.queued_bytes -= length
+            if self.queued_bytes:
+                self.head_offset += length
+            else:
+                self.head_offset = 0
+                self._single = b""
+            return self._transition_after_drain()
         remaining = length
         while remaining > 0:
             view = self.views[self.head]
@@ -354,6 +390,9 @@ class ChannelBuffer:
         if self.closed:
             return 0
         released = 0
+        if self._single:
+            self._single = b""
+            released = 1
         index = self.head
         while index < len(self.views):
             view = self.views[index]

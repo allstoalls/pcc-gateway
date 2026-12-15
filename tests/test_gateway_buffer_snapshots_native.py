@@ -68,6 +68,33 @@ def main():
     if kept[0].to_bytes(2, 3) != b"\x00\xffc" or kept[0].release() != 1:
         raise RuntimeError("adopted view lifetime")
     kept[1].release()
+    queue = ChannelBuffer(8, 2, 6, 16)
+    for _ in range(64):
+        if queue.append(payload) != BACKPRESSURE_HIGH or queue.peek_bytes() is not payload:
+            raise RuntimeError("direct payload")
+        if queue.read(3) != b"ab\x00" or queue.peek_bytes(2) != b"\xffc":
+            raise RuntimeError("partial direct payload")
+        if queue.consume(3) != BACKPRESSURE_LOW or queue.read() != b"ef":
+            raise RuntimeError("direct drain")
+    queue.append(payload)
+    queue.consume(6)
+    other = BufferSegment(3, b"123")
+    tail = other.view(1, 2)
+    other.release()
+    queue.append_view(tail)
+    tail.release()
+    retained = queue.peek_views(3)
+    if queue.read() != b"ef23" or queue.close() != 0:
+        raise RuntimeError("partial promotion")
+    if retained[0].to_bytes() != b"ef" or retained[1].to_bytes() != b"2":
+        raise RuntimeError("promoted owner lifetime")
+    if retained[0].release() != 1 or retained[1].release() != 1:
+        raise RuntimeError("promoted owner release")
+    pending = ChannelBuffer(8, 2, 6, 16)
+    pending.append(payload)
+    pending.consume(1)
+    if pending.close() != 1 or pending.close() != 0:
+        raise RuntimeError("direct close")
     print("BUFFER_SNAPSHOT_OK")
 main()
 """
