@@ -59,3 +59,23 @@ def test_fragmented_post_body_and_keepalive_use_the_production_codec():
         connection.close("contract-complete")
         generation.release()
         lifecycle.release_connection()
+
+
+@pytest.mark.parametrize("args, expected", [([], 1), (["4100"], 1), (["4100", "4"], 4)])
+def test_carrier_argument_preserves_single_server_and_connection_limit(monkeypatch, args, expected):
+    import web_frameworks_app as entry
+
+    started = []
+
+    class Server:
+        def __init__(self, app, config):
+            self.config = config
+
+        def run(self):
+            started.append((self.config.carrier_count, self.config.max_requests_per_connection))
+            return 0
+
+    monkeypatch.setattr(entry.sys, "argv", ["server", *args])
+    monkeypatch.setattr(entry, "GatewayServer", Server)
+    entry.main()
+    assert started == [(expected, 1000)]

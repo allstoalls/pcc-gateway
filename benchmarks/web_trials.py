@@ -88,17 +88,21 @@ def load(wrk, ports, route, seconds):
                 p99_us_max=max(c[-1] for c in receipts))
 
 
+def server_command(args, arm, port):
+    if arm == "reference":
+        return [str(args.python.absolute()), str(args.aiohttp.resolve()), str(port)]
+    return [str(Path(getattr(args, arm)).resolve()), str(port), str(args.carriers)]
+
+
 def measure(args, arm, path, host):
     reference = arm == "reference"
-    cmd = [str(args.python.absolute()), str(args.aiohttp.resolve())] if reference else [
-        str(Path(getattr(args, arm)).resolve())]
     ports, servers = [], []
     path.mkdir()
     with ExitStack() as cleanup:
         for i in range(args.workers):
             port = free_port()
             with (path / f"server-{i}.log").open("wb") as log:
-                server = subprocess.Popen([*cmd, str(port)], cwd=path, stdout=log, stderr=subprocess.STDOUT,
+                server = subprocess.Popen(server_command(args, arm, port), cwd=path, stdout=log, stderr=subprocess.STDOUT,
                                           env=REFERENCE_ENV if reference else {"PATH": "/nonexistent"})
             cleanup.callback(stop, server)
             ports.append(port)
@@ -145,7 +149,7 @@ def identity(args):
                                python=digest(args.python), versions=versions),
                 adapter=digest(__file__), load=digest(LUA), wrk=digest(args.wrk),
                 probe=digest(Path(__file__).with_name("web_frameworks_probe.py")),
-                route=args.route, connections=64)
+                route=args.route, connections=64, native_carriers_per_process=args.carriers)
 
 
 def main():
@@ -158,9 +162,13 @@ def main():
     parser.add_argument("--change", required=True, help="one changed package file")
     parser.add_argument("--route", choices=PATHS, required=True)
     parser.add_argument("--workers", type=int, choices=(1, 4), required=True)
+    parser.add_argument("--carriers", type=int, choices=(1, 4), default=1,
+                        help="native carriers per process, with one event loop per aiohttp process")
     parser.add_argument("--seconds", dest="rounds", type=int, default=3)
     parser.set_defaults(case="http")
     args = parser.parse_args()
+    if args.carriers > 1 and args.workers > 1:
+        parser.error("use --workers 1 for a shared carrier pool")
     args.wrk = shutil.which("wrk")
     if sys.platform != "darwin" or not args.wrk:
         parser.error("requires macOS and wrk")

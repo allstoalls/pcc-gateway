@@ -35,7 +35,7 @@ def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 3000
     config = GatewayConfig(
         listeners=(ListenerConfig("0.0.0.0", port),),
-        carrier_count=1,
+        carrier_count=int(sys.argv[2]) if len(sys.argv) > 2 else 1,
     )
     server = GatewayServer(build_app(), config=config)
     if server.run() != 0:

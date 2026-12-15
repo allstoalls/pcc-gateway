@@ -48,12 +48,16 @@ def test_source_identity_requires_exactly_declared_change_and_separate_control(t
         config[name] = binary
     tool = Path(__file__)
     args = SimpleNamespace(**config, python=tool, compiler=tool, runtime=tool, wrk=tool,
-                           aiohttp=tool, route="post", change="pcc_gateway/http1.py")
+                           aiohttp=tool, carriers=1, route="post", change="pcc_gateway/http1.py")
     with pytest.raises(ValueError, match="pinned"):
         web.identity(args)
     monkeypatch.setattr(web, "AIOHTTP_SOURCE", web.digest(tool))
     monkeypatch.setattr(web.subprocess, "check_output", lambda *a, **kw: "versions")
     assert web.identity(args)["changed_files"] == [args.change]
+    args.carriers = 4
+    assert web.identity(args)["native_carriers_per_process"] == 4
+    assert web.server_command(args, "trial", 3456) == [str(args.trial), "3456", "4"]
+    assert web.server_command(args, "reference", 3456) == [str(tool), str(tool), "3456"]
     args.change = "pcc_gateway/web/app.py"
     with pytest.raises(ValueError, match="declared"):
         web.identity(args)

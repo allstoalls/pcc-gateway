@@ -3,7 +3,8 @@
 `web_frameworks_app.py` implements the upstream API through `App`, `Router`,
 the normal HTTP/1 codec and `GatewayServer`: `GET /` returns an empty body,
 `GET /user/{id}` returns the supplied path parameter, and `POST /user` returns
-an empty body. It listens on `0.0.0.0:3000` with one carrier. Ordinary request,
+an empty body. It defaults to `0.0.0.0:3000` with one carrier. Optional
+positional arguments set the port and then the carrier count. Ordinary request,
 connection, buffer and drain limits remain enabled.
 
 The comparison uses upstream revision
@@ -84,8 +85,13 @@ env -u LC_ALL uv run python "$PCC_ROOT/scripts/run_process_tree_sample.py" \
 
 The inner trial driver owns the shared lock during each group. Run
 `--route root`, `--route id` and `--route post` separately, with 1 and
-4 processes on distinct ports. Each server runs one carrier or one
-asyncio loop. Four wrk clients use 16 persistent connections each and
+4 processes on distinct ports. By default each process runs one native
+carrier or one asyncio loop. For the shared-pool comparison, rebuild all
+three native servers from the entry point that accepts a carrier count.
+Run `--workers 1 --carriers 4` to compare a single four-carrier server
+with one unchanged aiohttp process. The trial plan records the native
+carrier count separately from the number of processes. Four wrk clients
+use 16 persistent connections each and
 verify every status and body. Server startup, dynamic-ID checks, connection
 recycling and warmup precede timing. QPS covers client launch through
 last completion. CPU per request uses server process deltas. RSS sums the
