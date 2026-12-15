@@ -3,6 +3,7 @@
 import os
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -17,6 +18,21 @@ import pcc
 PCC_CORE = Path(pcc.__file__).resolve().parents[1]
 sys.path.insert(0, str(PCC_CORE / "tests" / "python"))
 _DESELECTED = []
+
+
+@pytest.fixture
+def check_native_linkage():
+    """Inspect actual dylib dependencies of the generated Mach-O program."""
+    def check(executable):
+        if sys.platform == "darwin":
+            output = subprocess.check_output(
+                ["otool", "-L", str(executable)], text=True, timeout=10
+            )
+            # The first line is the executable path, including the test name.
+            dependencies = output.splitlines()[1:]
+            assert dependencies and all("libpython" not in entry.lower() for entry in dependencies), output
+
+    return check
 
 
 def pytest_deselected(items):

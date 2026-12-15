@@ -383,7 +383,7 @@ def test_response_encoder_owns_framing_and_rejects_injection() -> None:
 
 @pytest.mark.integration
 def test_current_pcc1_self_no_libpython_http1_origin_and_security_corpus(
-    tmp_path: Path, pcc_py_runtime_archive: Path
+    tmp_path: Path, pcc_py_runtime_archive: Path, check_native_linkage
 ) -> None:
     pcc1 = find_current_pcc1(PCC_CORE)
     if pcc1 is None:
@@ -414,7 +414,7 @@ def main() -> int:
         return 5
     target_rejected = False
     try:
-        Http1ServerCodec().feed(b"GET http://local/path HTTP/1.1\r\nHost: local\r\n\r\n")
+        Http1ServerCodec().feed(b"GET http://local/path HTTP/1.1\\r\\nHost: local\\r\\n\\r\\n")
     except Http1Error as error:
         target_rejected = error.code == "unsupported-target-form"
     if not target_rejected:
@@ -435,7 +435,6 @@ main()
             str(pcc1),
             "--backend",
             "self",
-            "--python-libpython=off",
             "--ir-scaffold=on",
             str(source),
             "-o",
@@ -448,6 +447,7 @@ main()
         timeout=600,
     )
     assert built.returncode == 0, built.stdout + built.stderr
+    check_native_linkage(executable)
     ran = subprocess.run(
         [str(executable)],
         cwd=tmp_path,

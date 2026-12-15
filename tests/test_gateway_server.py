@@ -3427,6 +3427,7 @@ def test_native_spawn_entries_have_compiler_visible_may_park_chain() -> None:
 def test_current_pcc1_self_no_libpython_product_shaped_gateway_core(
     tmp_path: Path,
     threaded_pcc_py_runtime_archive: Path,
+    check_native_linkage,
 ) -> None:
     """Compile with current pcc1; this does not claim a live listener gate."""
     pcc1 = find_current_pcc1(PCC_CORE)
@@ -3442,7 +3443,6 @@ def test_current_pcc1_self_no_libpython_product_shaped_gateway_core(
         str(pcc1),
         "--backend",
         "self",
-        "--python-libpython=off",
         "--ir-scaffold=on",
         str(PCC1_PRODUCT_SOURCE),
         "-o",
@@ -3457,6 +3457,7 @@ def test_current_pcc1_self_no_libpython_product_shaped_gateway_core(
         timeout=300,
     )
     assert built.returncode == 0, built.stdout + built.stderr
+    check_native_linkage(executable)
     ran = subprocess.run(
         [str(executable)],
         cwd=REPO,
