@@ -98,6 +98,16 @@ from .proxy import (
     UpstreamEndpoint,
     UpstreamGroup,
 )
+from .client_http1 import (
+    BlockingSocketTransport,
+    Http1Client,
+    Http1ClientExchange,
+    Http1Response,
+    HttpClientCancelled,
+    HttpClientError,
+    HttpClientUnavailable,
+    encode_client_request,
+)
 from .proxy_http1 import (
     Http1UpstreamCodec,
     PooledUpstreamConnection,
@@ -255,6 +265,14 @@ __all__ = [
     "UpstreamResponseBody",
     "UpstreamResponseEnd",
     "Http1UpstreamCodec",
+    "BlockingSocketTransport",
+    "Http1Client",
+    "Http1ClientExchange",
+    "Http1Response",
+    "HttpClientCancelled",
+    "HttpClientError",
+    "HttpClientUnavailable",
+    "encode_client_request",
     "encode_proxy_request_head",
     "ProxyDeadline",
     "ProxyExchange",

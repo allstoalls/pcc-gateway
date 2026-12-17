@@ -31,6 +31,22 @@ The dashboard uses `TaskScope` to run two child operations concurrently,
 join their results, and cancel/drain children on failure. See
 [dashboard_app.py](dashboard_app.py) for the complete example.
 
+## Call a local service
+
+`Http1Client` sends one request per connection to a numeric address, such as
+a model engine on `127.0.0.1`, and reads the body as it streams. It waits with
+`poll` on the calling thread, so call it from a plain thread, not a virtual
+thread. A refused, lost or stalled connection raises `HttpClientUnavailable`,
+and `cancelled()` returning true raises `HttpClientCancelled`. Both close the
+connection. It resolves no names and speaks no TLS.
+
+```python
+from pcc_gateway import Http1Client
+
+response = Http1Client("127.0.0.1", 8080).request("GET", "/v1/models")
+print(response.status, response.read_all())
+```
+
 ## Develop and test
 
 Clone `pcc` beside `pcc-gateway`. Both projects use **Python 3.15.0rc1**;
