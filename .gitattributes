@@ -1,0 +1,2 @@
+# Recorded benchmark output; keep it out of the repository language statistics.
+benchmarks/results/** linguist-generated=true
