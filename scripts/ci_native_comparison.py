@@ -45,7 +45,7 @@ def environment(core, runtime):
     env.update(
         PYTHONPATH=os.pathsep.join((str(core), str(ROOT))), PYTHONDONTWRITEBYTECODE="1",
         PCC_SOURCE_ROOT=str(core), PCC_REPO_ROOT=str(core), PCC_NO_AUTO_PCC1="1",
-        PCC_GC_BACKEND="0", PCC_WITH_THREADS="0", PCC_REFCOUNT_KIND="atomic",
+        PCC_WITH_THREADS="1", PCC_REFCOUNT_KIND="atomic",
         PCC_PY_FRONTEND_IR_CACHE="0", PCC_SELF_BACKEND_OBJECT_CACHE="0",
         PCC_RUNTIME_CC="pcc", PCC_RUNTIME_HIGH="py", PCC_RUNTIME_BUILD="owned",
         PCC_SELF_LINK="pcc", PCC_SELF_OBJ="pcc", PCC_IR_TO_OBJ_EMITTER="pcc",
@@ -209,7 +209,7 @@ def run(args):
         with native_admission_environment(env):
             artifacts = verifier.verify_platform_compiler(
                 args.receipt.resolve(strict=True), compiler=compiler, runtime_archive=runtime,
-                source_root=core, gc_backend=0, threads=False, refcount="atomic")
+                source_root=core, gc_backend=0, threads=True, refcount="atomic")
         report["artifacts"] = artifacts
         report["native_validation"] = "SOURCE_MATCHED_STAGE1_ADMITTED"
         save(output / "report.json", report)
@@ -235,7 +235,7 @@ def run(args):
         with native_admission_environment(env):
             after = verifier.verify_platform_compiler(
                 args.receipt.resolve(strict=True), compiler=compiler, runtime_archive=runtime,
-                source_root=core, gc_backend=0, threads=False, refcount="atomic")
+                source_root=core, gc_backend=0, threads=True, refcount="atomic")
         if after != artifacts or source_identity(ROOT) != report["gateway"] or source_identity(core) != report["pcc"]:
             raise ValueError("source or admitted native artifacts changed during comparison")
         if sha(report["cleanup_canary"]["artifact"]) != report["cleanup_canary"]["artifact_sha256"]:

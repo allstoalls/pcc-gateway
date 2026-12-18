@@ -26,7 +26,7 @@ SOURCE_TESTS = (
     "tests/python/test_platform_bootstrap_failure_receipts.py",
     "tests/python/test_pcc_stage1_build_tool.py",
 )
-SOURCE_TEST_COUNTS = (109, 31, 21, 14)
+SOURCE_TEST_COUNTS = (169, 35, 21, 22)
 
 
 def source_test_dependencies(core):
@@ -82,7 +82,7 @@ def run(args):
             report["status"] = "SOURCE_TESTS_PASSED"
             return 0
         # This helper owns a 1200-second / 16-GiB guard and its own lock.
-        # It builds one baseline single-thread archive, then checks provenance.
+        # It builds one threaded runtime archive, then checks provenance.
         with native_admission_environment(env):
             report["runtime"] = gate.prepare_runtime(output, archive, env)
         save(output / "report.json", report)
@@ -102,7 +102,7 @@ def run(args):
             report["artifacts"] = verifier.verify_platform_compiler(
                 bootstrap / "shared/receipt.json", compiler=bootstrap / "shared/pcc1",
                 runtime_archive=archive, source_root=core, gc_backend=0,
-                threads=False, refcount="atomic")
+                threads=True, refcount="atomic")
         if source_identity(ROOT) != report["gateway"] or source_identity(core) != report["pcc"]:
             raise ValueError("source changed during native build")
         report["status"] = "ADMITTED_STAGE1"

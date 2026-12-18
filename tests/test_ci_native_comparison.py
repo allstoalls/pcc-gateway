@@ -92,9 +92,9 @@ def orchestration(tmp_path, monkeypatch):
     def verify(path, **kwargs):
         assert Path(path) == receipt
         assert kwargs == {"compiler": compiler, "runtime_archive": runtime, "source_root": core,
-                          "gc_backend": 0, "threads": False, "refcount": "atomic"}
+                          "gc_backend": 0, "threads": True, "refcount": "atomic"}
         assert ci.os.environ["PCC_RUNTIME_CC"] == "pcc"
-        assert ci.os.environ["PCC_WITH_THREADS"] == "0"
+        assert ci.os.environ["PCC_WITH_THREADS"] == "1"
         calls.append("admit")
         value = copy.deepcopy(proof)
         if state["after_mutation"] and calls.count("admit") == 2:
@@ -302,7 +302,7 @@ def test_environment_preserves_guard_but_drops_experiments(monkeypatch):
     assert "LC_ALL" not in env
     assert env["PCC_WORKER_TREE_BUDGET_BYTES"] == "2147483648"
     assert env["PCC_WORKER_TREE_STATE_PATH"] == "/guard/state.tsv"
-    assert env["PCC_WITH_THREADS"] == "0" and env["PCC_REFCOUNT_KIND"] == "atomic"
+    assert env["PCC_WITH_THREADS"] == "1" and env["PCC_REFCOUNT_KIND"] == "atomic"
 
 
 def test_native_compile_route_matches_platform_canary_without_changing_admission(tmp_path):
@@ -408,7 +408,7 @@ def test_build_uses_one_owned_runtime_and_existing_stage1_caps(orchestration, mo
     monkeypatch.setattr(build, "linux_timer_identity", ci.compare.linux_timer_identity)
     def prepare(output, archive, env):
         calls.append("runtime")
-        assert output == args.output and env["PCC_WITH_THREADS"] == "0"
+        assert output == args.output and env["PCC_WITH_THREADS"] == "1"
         assert archive == output / "runtime/libpy_runtime_pcc_py.a"
         return {"path": str(archive)}
     gate = SimpleNamespace(environment=lambda: ci.environment(args.pcc_source,
@@ -418,7 +418,7 @@ def test_build_uses_one_owned_runtime_and_existing_stage1_caps(orchestration, mo
         assert receipt == args.output / "bootstrap/shared/receipt.json"
         assert kwargs["compiler"] == args.output / "bootstrap/shared/pcc1"
         assert kwargs["runtime_archive"] == args.output / "runtime/libpy_runtime_pcc_py.a"
-        assert kwargs["threads"] is False and kwargs["gc_backend"] == 0
+        assert kwargs["threads"] is True and kwargs["gc_backend"] == 0
         return {"qualification": "synthetic Stage1"}
     verifier.verify_platform_compiler = verify
     monkeypatch.setattr(build, "load_core_module", lambda core, name: verifier if name == "verify_pcc1_platform" else gate)
@@ -461,7 +461,7 @@ def test_source_gate_preserves_exact_default_selection_without_building(orchestr
         calls.append("source-tests")
         assert output == args.output and name == "verifier-contracts"
         assert nodes == build.SOURCE_TESTS
-        assert kwargs == {"counts": (109, 31, 21, 14), "timeout": 120}
+        assert kwargs == {"counts": (169, 35, 21, 22), "timeout": 120}
         assert "PCC_RUNTIME_ARCHIVE" not in env and env["PCC_TEST_NO_NATIVE_PROVISIONING"] == "1"
         return ["synthetic selected node"]
     gate = SimpleNamespace(environment=lambda: ci.environment(args.pcc_source, Path("unused")),
@@ -507,7 +507,7 @@ def test_native_workflow_is_pinned_bounded_and_retains_real_binary_bytes():
         "pytest", "pytest-xdist", "execnet", "colorama", "iniconfig", "packaging", "pluggy", "pygments"}
     assert requirements.count("--hash=sha256:") == 8 and "--only-binary :all:" in requirements
     pin = json.loads((ROOT / ".ci/pcc-native-source.json").read_text())
-    assert pin["repository"] == "ikshengmin/pcc" and pin["receipt_schema"] == "pcc.platform-bootstrap.v1"
+    assert pin["repository"] == "allstoalls/pcc" and pin["receipt_schema"] == "pcc.platform-bootstrap.v1"
     assert all(re.fullmatch("[0-9a-f]{40}", pin[field]) for field in ("commit", "tree"))
 
 

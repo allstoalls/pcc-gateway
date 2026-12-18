@@ -104,7 +104,7 @@ def environment(core, *, host_only):
         PCC_TEST_NO_NATIVE_PROVISIONING="1",
         PCC_GATEWAY_HOST_ONLY="1" if host_only else "0",
         PCC_SOURCE_ROOT=str(core), PCC_REPO_ROOT=str(core),
-        PCC_RUNTIME_HIGH="py", PCC_WITH_THREADS="0", PCC_GC_BACKEND="0",
+        PCC_RUNTIME_HIGH="py", PCC_WITH_THREADS="1",
         PCC_REFCOUNT_KIND="atomic", PCC_PY_FRONTEND_IR_CACHE="0",
         PCC_SELF_BACKEND_OBJECT_CACHE="0",
     )

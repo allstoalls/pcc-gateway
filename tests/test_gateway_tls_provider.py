@@ -307,9 +307,10 @@ def test_provider_digest_reader_is_pcc_owned_streaming_and_total_bounded() -> No
     assert "pcc_gc_load_ptr" in bounded_lowering
     assert "_release_rooted_pcc_lifetimes" in bounded_lowering
     assert "_emit_post_call_err_check" in bounded_lowering
-    assert "self._gc_pin(result)" in bounded_lowering
+    # pcc has one collector and pins are no-ops: the lowering keeps the
+    # error-path release of the owned result and emits no explicit pin.
     assert "pinned_release_on_error=((result, True),)" in bounded_lowering
-    assert "self._gc_unpin(result)" in bounded_lowering
+    assert "self._gc_pin(result)" not in bounded_lowering
     assert '"py_sha256_file_hex_bounded": (_PYOBJ, [_PYOBJ, _I64], False)' in (
         runtime_abi
     )

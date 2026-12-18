@@ -40,7 +40,7 @@ jobs:
           import json, re
           from pathlib import Path
           pin = json.loads(Path('gateway/.ci/pcc-native-source.json').read_text())
-          assert pin['repository'] == 'ikshengmin/pcc'
+          assert pin['repository'] == 'allstoalls/pcc'
           assert pin['receipt_schema'] == 'pcc.platform-bootstrap.v1'
           for field in ('commit', 'tree'):
               assert re.fullmatch('[0-9a-f]{40}', pin[field])
@@ -49,7 +49,7 @@ jobs:
       - name: Check out selected clean PCC source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ikshengmin/pcc
+          repository: allstoalls/pcc
           ref: ${{ steps.pcc.outputs.commit }}
           path: pcc
           persist-credentials: false

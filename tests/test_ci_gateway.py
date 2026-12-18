@@ -29,7 +29,7 @@ def test_workflow_is_host_only_source_pinned_and_always_retains_evidence():
     uses = re.findall(r"uses: (\S+)", text)
     assert len(uses) == 4 and all(re.fullmatch(r"actions/[a-z-]+@[a-f0-9]{40}", item) for item in uses)
     pin = json.loads(ci.PIN.read_text())
-    assert pin["repository"] == "ikshengmin/pcc"
+    assert pin["repository"] == "allstoalls/pcc"
     assert re.fullmatch("[a-f0-9]{40}", pin["commit"])
     assert re.fullmatch("[a-f0-9]{40}", pin["tree"])
 

@@ -31,14 +31,14 @@ jobs:
           import json, re
           from pathlib import Path
           pin = json.loads(Path('.ci/pcc-source.json').read_text())
-          assert pin['repository'] == 'ikshengmin/pcc'
+          assert pin['repository'] == 'allstoalls/pcc'
           assert re.fullmatch('[0-9a-f]{40}', pin['commit'])
           print('commit=' + pin['commit'])
           PY
       - name: Check out pinned PCC source only
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ikshengmin/pcc
+          repository: allstoalls/pcc
           ref: ${{ steps.pcc.outputs.commit }}
           path: pcc
           persist-credentials: false
