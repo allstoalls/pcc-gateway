@@ -1,6 +1,6 @@
 {
   "repository": "allstoalls/pcc",
-  "commit": "5c2884209241912dded5c52eb10c111666b9ae29",
-  "tree": "8a2df46da1971d4b2c7be074c82592e3dabd56da",
+  "commit": "cfc122ff9ebe793296f0367c18293db24b298557",
+  "tree": "b00fc19d9d15bc812ca569188ce2e785d367226b",
   "receipt_schema": "pcc.platform-bootstrap.v1"
 }

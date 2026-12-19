@@ -466,7 +466,7 @@ def test_source_gate_preserves_exact_default_selection_without_building(orchestr
         calls.append("source-tests")
         assert output == args.output and name == "verifier-contracts"
         assert nodes == build.SOURCE_TESTS
-        assert kwargs == {"counts": (169, 35, 21, 22), "timeout": 120}
+        assert kwargs == {"counts": (169, 39, 21, 22), "timeout": 120}
         assert "PCC_RUNTIME_ARCHIVE" not in env and env["PCC_TEST_NO_NATIVE_PROVISIONING"] == "1"
         return ["synthetic selected node"]
     gate = SimpleNamespace(environment=lambda: ci.environment(args.pcc_source, Path("unused")),

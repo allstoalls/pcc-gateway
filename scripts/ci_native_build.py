@@ -26,7 +26,7 @@ SOURCE_TESTS = (
     "tests/python/test_platform_bootstrap_failure_receipts.py",
     "tests/python/test_pcc_stage1_build_tool.py",
 )
-SOURCE_TEST_COUNTS = (169, 35, 21, 22)
+SOURCE_TEST_COUNTS = (169, 39, 21, 22)
 
 
 def source_test_dependencies(core):
