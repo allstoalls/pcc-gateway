@@ -195,8 +195,11 @@ def test_cleanup_canary_requires_real_compile_artifact_and_exact_marker(tmp_path
     def command(argv, **kwargs):
         calls.append(argv)
         if len(calls) == 1:
-            assert argv[0] == str(compiler)
-            assert argv[1:7] == ["--backend", "self", "--python-libpython", "off", "--ir-scaffold", "on"]
+            assert argv == [
+                str(compiler), "--backend", "self", "--ir-scaffold", "on",
+                str(ROOT / "tests/fixtures/gateway/structured_scope_app.py"),
+                "-o", str(tmp_path / "structured-scope-canary"),
+            ]
             assert kwargs["timeout"] == 300
             Path(argv[-1]).write_text("synthetic emitted artifact")
             return subprocess.CompletedProcess(argv, 1 if failure == "compile" else 0, "", "")

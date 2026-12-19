@@ -93,9 +93,13 @@ def save(path, report):
             temporary.unlink(missing_ok=True)
 
 
+def native_compile_command(compiler, source, output, *, compiler_args=()):
+    return [str(compiler), *compiler_args, "--backend", "self", "--ir-scaffold", "on",
+            str(source), "-o", str(output)]
+
+
 def compile_arm(label, compiler, source, output, log, *, env, report, report_path, compiler_args=()):
-    command = [compiler, *compiler_args, "--backend", "self", "--python-libpython", "off",
-               "--ir-scaffold", "on", str(source), "-o", str(output)]
+    command = native_compile_command(compiler, source, output, compiler_args=compiler_args)
     row = {
         "path": compiler, "sha256": digest(compiler), "command": command,
         "source": str(source), "log": str(log), "status": "RUNNING",

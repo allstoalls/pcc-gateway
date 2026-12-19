@@ -163,8 +163,7 @@ def verify_selection(report, *, pending=False):
 def run_cleanup_canary(compiler, env, output, dependency_receipt):
     source = ROOT / "tests/fixtures/gateway/structured_scope_app.py"
     artifact = output / "structured-scope-canary"
-    command = [str(compiler), "--backend", "self", "--python-libpython", "off",
-               "--ir-scaffold", "on", str(source), "-o", str(artifact)]
+    command = compare.native_compile_command(compiler, source, artifact)
     # Keep output emitted before a timeout or interruption. Captured pipes
     # only reach the following code when run_command returns successfully.
     with (output / "cleanup-compile.stdout").open("w") as stdout, \

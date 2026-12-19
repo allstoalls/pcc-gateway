@@ -18,6 +18,10 @@ def test_compile_receipt_survives_each_command_outcome(tmp_path, monkeypatch, ou
     def run(command, **kwargs):
         pending = json.loads(report_path.read_text())
         assert pending["compilers"]["pcc1"]["status"] == "RUNNING"
+        assert command == pending["compilers"]["pcc1"]["command"] == [
+            str(compiler), "--backend", "self", "--ir-scaffold", "on",
+            str(tmp_path / "source.py"), "-o", str(output),
+        ]
         assert kwargs["timeout"] == 300
         kwargs["stdout"].write("compiler diagnostic\n")
         if outcome == "timeout":
