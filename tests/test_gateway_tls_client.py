@@ -492,3 +492,48 @@ def test_native_loopback_fixture_is_explicit_and_never_builds_or_falls_back():
     assert "finally:\n        client.close()" in source
     for forbidden in ("subprocess", "import ssl", "import socket", "ctypes", "libcurl", "urllib"):
         assert forbidden not in source
+
+
+def test_start_tls_adopts_existing_stream_and_preserves_http_policy():
+    provider = Provider()
+    provider.alpn = ""
+    config = tls.TlsClientConfig("localhost", alpn=None)
+    context = tls.TlsClientContext(provider, config)
+    transport = Transport()
+    client = NativeTlsClient(context, transport=transport)
+    provider.handshakes = [tls.TlsResult(tls.TLS_WANT_WRITE),
+                           tls.TlsResult(tls.TLS_WANT_READ), tls.TlsResult(tls.TLS_OK)]
+    client.start_tls(52, 1000)
+    assert client.connected and provider.names == ["localhost"]
+    assert not transport.opened and [w[1] for w in transport.waits] == [4, 1]
+    with pytest.raises(TlsClientError):
+        client.start_tls(53, 1000)
+    assert client.fd == 52 and client.connected
+    client.close()
+    client.close()
+    context.close()
+    assert transport.closed == [52] and provider.freed_sessions == 1
+
+
+@pytest.mark.parametrize("reason", ["certificate", "cancel", "deadline"])
+def test_failed_upgrade_consumes_fd_once(reason):
+    client, provider, context, transport = make_client()
+    if reason == "certificate":
+        provider.handshakes = [tls.TlsResult(tls.TLS_ERROR, error_code=tls.TLS_ERR_CERTIFICATE)]
+    else:
+        provider.handshakes = [tls.TlsResult(tls.TLS_WANT_READ)]
+        if reason == "cancel":
+            transport.on_wait = client.cancel
+    with pytest.raises(TlsClientError):
+        client.start_tls(52, 12)
+    client.close()
+    context.close()
+    assert not transport.opened and transport.closed == [52]
+    assert provider.freed_sessions == provider.freed_contexts == 1
+
+
+def test_stream_context_rejects_old_provider(monkeypatch):
+    model = RawAbiModel(monkeypatch)
+    with pytest.raises(tls.TlsProviderError, match="lacks verified client"):
+        model.provider.create_client_context(tls.TlsClientConfig("localhost", alpn=None))
+    assert not model.calls

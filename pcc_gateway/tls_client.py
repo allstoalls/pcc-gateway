@@ -144,6 +144,15 @@ class NativeTlsClient:
     def connect(self, address: str, port: int, deadline_ms: int) -> None:
         return virtual_thread.call(_connect_tls_client, self, address, port, deadline_ms)
 
+    def start_tls(self, fd: int, deadline_ms: int) -> None:
+        """Take ownership of an established nonblocking socket and upgrade it.
+
+        Finish all plaintext I/O and detach the socket first. A fresh client
+        consumes a valid fd even if authentication fails. Rejected duplicate
+        or concurrent calls leave the supplied descriptor with the caller.
+        """
+        return virtual_thread.call(_start_tls_client, self, fd, deadline_ms)
+
     def read(self, limit: int, deadline_ms: int) -> bytes:
         return virtual_thread.call(_read_tls_client, self, limit, deadline_ms)
 
@@ -219,21 +228,41 @@ def _connect_tls_client(client: NativeTlsClient, address: str,
             if outcome != PCC_SOCKET_WOULD_BLOCK:
                 raise TlsClientError(TLS_ERR_IO, "connect")
             _wait_tls_client(client, PCC_IO_WRITE, deadline_ms, "connect")
-        client.channel = client.context.new_channel(client.fd)
-        while True:
-            client._budget(deadline_ms, "handshake")
-            result = virtual_thread.call(client.channel.handshake,
-                client.transport.now_ms(), deadline_ms)
-            if result.status == TLS_OK:
-                client._budget(deadline_ms, "handshake")
-                client.connected = True
-                return
-            _wait_tls_result(client, result, deadline_ms, "handshake")
+        virtual_thread.call(_handshake_tls_client, client, deadline_ms)
     except BaseException:
         client._abort()
         raise
     finally:
         client._end()
+
+
+def _start_tls_client(client: NativeTlsClient, fd: int, deadline_ms: int) -> None:
+    client._begin("start_tls")
+    try:
+        if client.fd >= 0 or client.channel is not None or fd < 0:
+            raise TlsClientError(TLS_ERR_CONFIGURATION, "start_tls")
+        client.fd = fd
+        try:
+            virtual_thread.call(_handshake_tls_client, client, deadline_ms)
+        except BaseException:
+            client._abort()
+            raise
+    finally:
+        client._end()
+
+
+def _handshake_tls_client(client: NativeTlsClient, deadline_ms: int) -> None:
+    client._budget(deadline_ms, "handshake")
+    client.channel = client.context.new_channel(client.fd)
+    while True:
+        client._budget(deadline_ms, "handshake")
+        result = virtual_thread.call(client.channel.handshake,
+            client.transport.now_ms(), deadline_ms)
+        if result.status == TLS_OK:
+            client._budget(deadline_ms, "handshake")
+            client.connected = True
+            return
+        _wait_tls_result(client, result, deadline_ms, "handshake")
 
 
 def _read_tls_client(client: NativeTlsClient, limit: int, deadline_ms: int) -> bytes:

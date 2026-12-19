@@ -597,6 +597,24 @@ def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path) -> None:
         PCC_TLS_REQUIRED_CAPABILITIES
     )
 
+    # Stream upgrades explicitly opt out of ALPN. An empty ordinary (HTTP)
+    # request must continue to fail, including on Darwin.
+    assert request.flags & tls_module.PCC_TLS_CAP_CLIENT_NO_ALPN
+    op = tls_module.PCC_TLS_OP_CLIENT_CONTEXT_CREATE
+    request = _NativeTlsRequest(struct_size=160, abi_version=1, operation=op)
+    assert call(op, ctypes.byref(request)) == TLS_ERROR
+    request.flags = tls_module.PCC_TLS_CLIENT_NO_ALPN
+    unexpected = ctypes.create_string_buffer(b"8:http/1.1")
+    request.input2 = ctypes.cast(unexpected, ctypes.c_void_p)
+    request.input2_len = 10
+    assert call(op, ctypes.byref(request)) == TLS_ERROR
+    request.input2_len = 0
+    request.input2 = None
+    assert call(op, ctypes.byref(request)) == TLS_OK
+    assert request.primary
+    request.operation = tls_module.PCC_TLS_OP_CONTEXT_FREE
+    assert call(request.operation, ctypes.byref(request)) == TLS_CLOSED
+
 
 def test_registry_rejects_unnamed_versionless_or_unlabeled_provider() -> None:
     provider = ScriptedTestProvider()

@@ -129,6 +129,8 @@ PCC_TLS_CAP_CLOSE_NOTIFY = 1 << 7
 PCC_TLS_CAP_CLIENT_CERTIFICATE = 1 << 8
 PCC_TLS_CAP_CLIENT = 1 << 9
 PCC_TLS_CAP_VERIFY_HOSTNAME = 1 << 10
+PCC_TLS_CAP_CLIENT_NO_ALPN = 1 << 11
+PCC_TLS_CLIENT_NO_ALPN = 1
 PCC_TLS_REQUIRED_CAPABILITIES = (
     PCC_TLS_CAP_TLS12
     | PCC_TLS_CAP_TLS13
@@ -377,7 +379,8 @@ class TlsClientConfig:
     Verification cannot be disabled. Empty ca_file selects OpenSSL's system
     roots. This first capability requires an ASCII DNS name; IP identities and
     IDNA conversion are unavailable. A separate numeric connect address never
-    replaces the configured authenticated identity.
+    replaces the configured authenticated identity. Explicit alpn=None selects
+    a protocol with no ALPN negotiation, such as an in-band stream upgrade.
     """
 
     def __init__(self, server_name: str, ca_file: str = "", alpn=("http/1.1",)):
@@ -392,8 +395,8 @@ class TlsClientConfig:
             raise ValueError("TLS client CA path is too long")
         self.server_name = name
         self.ca_file = ca_file
-        self.alpn = _validate_alpn(tuple(alpn))
-        if not self.alpn:
+        self.alpn = () if alpn is None else _validate_alpn(tuple(alpn))
+        if alpn is not None and not self.alpn:
             raise ValueError("TLS client requires at least one ALPN protocol")
 
 
@@ -1162,6 +1165,8 @@ class PccNativeTlsProvider:
     def create_client_context(self, config: TlsClientConfig):
         self.activate()
         required = PCC_TLS_CLIENT_REQUIRED_CAPABILITIES
+        if not config.alpn:
+            required |= PCC_TLS_CAP_CLIENT_NO_ALPN
         if self.capabilities & required != required:
             raise TlsProviderError("native TLS provider lacks verified client capability")
         ca_storage = stack_alloc(4097)
@@ -1171,6 +1176,8 @@ class PccNativeTlsProvider:
             alpn_storage, self._alpn_wire(config.alpn), 8193)
         request = stack_alloc(_PCC_TLS_REQUEST_BYTES)
         self._request(request, PCC_TLS_OP_CLIENT_CONTEXT_CREATE)
+        if not config.alpn:
+            store_i64(request, _PCC_TLS_REQ_FLAGS, PCC_TLS_CLIENT_NO_ALPN)
         store_ptr(request, _PCC_TLS_REQ_INPUT0, ca_storage)
         store_i64(request, _PCC_TLS_REQ_INPUT0_LEN, ca_length)
         store_ptr(request, _PCC_TLS_REQ_INPUT2, alpn_storage)
@@ -1931,7 +1938,7 @@ class TlsChannel:
                 return self._provider_failure("selected_alpn: " + str(error))
             if not isinstance(selected_alpn, str):
                 return self._contract_failure("selected_alpn returned a non-string")
-            if self.is_client and not selected_alpn:
+            if self.is_client and self.generation.config.alpn and not selected_alpn:
                 return self._remember(_tls_error(TLS_ERR_ALPN, "TLS client ALPN missing"))
             if selected_alpn and selected_alpn not in self.generation.config.alpn:
                 return self._remember(

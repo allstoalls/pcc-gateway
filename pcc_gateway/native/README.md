@@ -98,9 +98,8 @@ The same v1 dispatcher has additive `CLIENT_CONTEXT_CREATE` (11) and
 `CLIENT_CONNECTION_CREATE` (12) operations. Its request remains 160 bytes and
 old server operation numbers retain their meaning. Clients require both new
 `CLIENT` and `VERIFY_HOSTNAME` capability bits; an old server-only provider is
-rejected rather than used as an unauthenticated client. These client bits are
-currently advertised only on Linux. Darwin, Windows and ARM hardware execution
-have not been qualified; non-Linux client calls fail explicitly.
+rejected rather than used as an unauthenticated client. Client capabilities require Linux or Darwin with
+`MSG_NOSIGNAL`. Other targets fail explicitly.
 
 `TlsClientConfig(server_name, ca_file="", alpn=("http/1.1",))` requires an ASCII
 DNS identity. It normalizes case/trailing dot, rejects wildcards and numeric
@@ -111,10 +110,33 @@ SNI, `SSL_set1_host`, `SSL_VERIFY_PEER`, and DNS SAN checking with
 nonempty absolute `ca_file` selects PEM trust anchors; otherwise OpenSSL's
 system default verify paths are used. Trust-store load errors fail context
 creation; absent/unusable roots fail certificate verification during handshake.
-TLS 1.2–1.3 and security level 2 remain mandatory. Client ALPN must be offered
-and selected; absent or unoffered negotiation is an error.
+TLS 1.2–1.3 and security level 2 remain mandatory. The default HTTP client requires an offered and selected ALPN protocol.
+For an in-band upgrade with no ALPN, explicitly use `alpn=None`. This requires
+the additive `CLIENT_NO_ALPN` capability and the matching context flag.
+Unsolicited negotiation still fails.
 
-Linux client sessions attach one OpenSSL socket BIO using nonblocking `recv`
+After consuming the plaintext upgrade response and draining writes, transfer
+the established nonblocking socket to a fresh client in a virtual thread:
+
+```python
+from pcc_gateway import NativeTlsClient, TlsClientConfig, TlsClientContext
+
+def upgrade(provider, fd, dns_name, ca_file, deadline_ms):
+    config = TlsClientConfig(dns_name, ca_file, alpn=None)
+    context = TlsClientContext(provider, config)
+    try:
+        client = NativeTlsClient(context)
+        client.start_tls(fd, deadline_ms)
+        return client  # the caller must shut down or close the client
+    finally:
+        context.close()  # an open channel holds its own lease
+```
+
+The client consumes the fd on admission and closes it on handshake failure.
+An event loop can instead keep socket ownership and call the provider ABI
+directly, using its own readiness and timeout machinery.
+
+Linux and Darwin client sessions attach one OpenSSL socket BIO using nonblocking `recv`
 and `send(..., MSG_NOSIGNAL)`. It translates EINTR/EAGAIN/EWOULDBLOCK to retry
 flags and preserves short reads/writes. It holds only a borrowed fd and frees
 its BIO/method after the SSL object, never closes the socket, changes signal

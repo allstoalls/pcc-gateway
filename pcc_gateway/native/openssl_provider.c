@@ -31,8 +31,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/socket.h>
+#ifdef MSG_NOSIGNAL
+#define PCC_TLS_CLIENT_BIO 1
+#endif
 #endif
 
 #include <openssl/crypto.h>
@@ -78,7 +81,7 @@ typedef struct pcc_openssl_connection {
     BIO_METHOD *socket_method;
 } pcc_openssl_connection;
 
-#if defined(__linux__)
+#ifdef PCC_TLS_CLIENT_BIO
 /* A numeric descriptor borrow, not a socket owner. MSG_NOSIGNAL protects each
  * write without altering the host application's signal handlers or masks. */
 static int pcc_tls_bio_create(BIO *bio)
@@ -385,9 +388,9 @@ static int64_t pcc_tls_probe(pcc_tls_provider_v1_request *request)
         | PCC_TLS_CAP_NONBLOCKING
         | PCC_TLS_CAP_CLOSE_NOTIFY
         | PCC_TLS_CAP_CLIENT_CERTIFICATE;
-#if defined(__linux__)
+#ifdef PCC_TLS_CLIENT_BIO
     request->flags |= PCC_TLS_CAP_CLIENT
-        | PCC_TLS_CAP_VERIFY_HOSTNAME;
+        | PCC_TLS_CAP_VERIFY_HOSTNAME | PCC_TLS_CAP_CLIENT_NO_ALPN;
 #endif
     return pcc_tls_finish(request, PCC_TLS_OK, PCC_TLS_ERR_NONE);
 }
@@ -529,14 +532,14 @@ static int64_t pcc_tls_context_free(pcc_tls_provider_v1_request *request)
 
 static int64_t pcc_tls_client_context_create(pcc_tls_provider_v1_request *request)
 {
-#if !defined(__linux__)
+#ifndef PCC_TLS_CLIENT_BIO
     /* No process-signal fallback on platforms without the qualified BIO. */
     return pcc_tls_error(request, PCC_TLS_ERR_CONFIGURATION);
 #else
     pcc_openssl_context *context = NULL;
     char *ca_path = NULL;
     int64_t error = PCC_TLS_ERR_CONFIGURATION;
-    if (request->flags != 0 || request->input1_len != 0
+    if (request->flags > PCC_TLS_CLIENT_NO_ALPN || request->input1_len != 0
         || request->input3_len != 0)
         goto failed;
     if (request->input0_len != 0) {
@@ -550,9 +553,13 @@ static int64_t pcc_tls_client_context_create(pcc_tls_provider_v1_request *reques
         goto failed;
     context->is_client = 1;
     error = PCC_TLS_ERR_CONFIGURATION;
-    if (!pcc_tls_parse_alpn(request->input2, request->input2_len,
-                            &context->alpn, &context->alpn_len))
+    if (request->flags == PCC_TLS_CLIENT_NO_ALPN) {
+        if (request->input2_len != 0)
+            goto failed;
+    } else if (!pcc_tls_parse_alpn(request->input2, request->input2_len,
+                                    &context->alpn, &context->alpn_len)) {
         goto failed;
+    }
     error = PCC_TLS_ERR_PROVIDER;
     context->ssl_ctx = SSL_CTX_new(TLS_client_method());
     if (context->ssl_ctx == NULL
@@ -590,7 +597,7 @@ failed:
 #endif
 }
 
-#if defined(__linux__)
+#ifdef PCC_TLS_CLIENT_BIO
 static int pcc_tls_dns_identity_valid(const char *name, size_t length)
 {
     size_t index;
@@ -652,7 +659,7 @@ static int64_t pcc_tls_connection_create(pcc_tls_provider_v1_request *request)
 static int64_t pcc_tls_client_connection_create(
     pcc_tls_provider_v1_request *request)
 {
-#if !defined(__linux__)
+#ifndef PCC_TLS_CLIENT_BIO
     return pcc_tls_error(request, PCC_TLS_ERR_CONFIGURATION);
 #else
     pcc_openssl_context *context = request->primary;
@@ -680,8 +687,9 @@ static int64_t pcc_tls_client_connection_create(
                                       | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     if (SSL_set1_host(connection->ssl, name) != 1
         || SSL_set_tlsext_host_name(connection->ssl, name) != 1
-        || SSL_set_alpn_protos(connection->ssl,
-                               context->alpn, context->alpn_len) != 0)
+        || (context->alpn_len != 0
+            && SSL_set_alpn_protos(connection->ssl, context->alpn,
+                                   context->alpn_len) != 0))
         goto failed;
     error = PCC_TLS_ERR_IO;
     if (!pcc_tls_attach_client_socket(connection, (int)request->secondary.integer))

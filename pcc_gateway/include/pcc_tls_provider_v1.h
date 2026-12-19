@@ -58,7 +58,12 @@ enum pcc_tls_provider_v1_capability {
     PCC_TLS_CAP_CLOSE_NOTIFY = UINT64_C(1) << 7,
     PCC_TLS_CAP_CLIENT_CERTIFICATE = UINT64_C(1) << 8,
     PCC_TLS_CAP_CLIENT = UINT64_C(1) << 9,
-    PCC_TLS_CAP_VERIFY_HOSTNAME = UINT64_C(1) << 10
+    PCC_TLS_CAP_VERIFY_HOSTNAME = UINT64_C(1) << 10,
+    PCC_TLS_CAP_CLIENT_NO_ALPN = UINT64_C(1) << 11
+};
+
+enum pcc_tls_client_context_flag {
+    PCC_TLS_CLIENT_NO_ALPN = 1
 };
 
 /* Stable error values mirror pcc.gateway.tls TLS_ERR_* exactly. */
@@ -169,7 +174,9 @@ int64_t pcc_tls_provider_v1_call(
  *
  * CLIENT_CONTEXT_CREATE (requires CLIENT and VERIFY_HOSTNAME capabilities):
  *   input0 <- absolute PEM server trust-anchor path, or empty for system roots
- *   input2 <- repeated decimal-length ':' ALPN tokens; flags must be zero
+ *   input2 <- repeated decimal-length ':' ALPN tokens with flags zero.
+ *   For in-band upgrades without ALPN, require CLIENT_NO_ALPN capability,
+ *   set flags to PCC_TLS_CLIENT_NO_ALPN and leave input2 empty.
  *   primary <- new client context. Peer chain verification is mandatory.
  *   A missing/unreadable trust store is an error, never VERIFY_NONE.
  *
