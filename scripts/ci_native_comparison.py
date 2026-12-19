@@ -57,6 +57,11 @@ def environment(core, runtime):
     for name in ("PCC_WORKER_TREE_BUDGET_BYTES", "PCC_WORKER_TREE_STATE_PATH", "PCC_WORKER_TREE_RECOVERY"):
         if name in os.environ:
             env[name] = os.environ[name]
+    # Only this guard's own state file can accept coalesced worker requests.
+    # The scheduler still has to read and validate the subsequent RSS sample.
+    state = env.get("PCC_WORKER_TREE_STATE_PATH")
+    if state and os.environ.get("PCC_WORKER_TREE_REFRESH") == state:
+        env["PCC_WORKER_TREE_REFRESH"] = state
     return env
 
 
@@ -72,6 +77,9 @@ def native_compile_environment(admitted_environment, output):
     return dict(admitted_environment,
                 PCC_RUNTIME_CC="/usr/bin/false",
                 PCC_HOST_PYTHON=str(output / "forbidden-host-python"),
+                # Keep per-module phases in the existing compiler stderr logs
+                # even when the application never reaches its first request.
+                PCC_PY_FRONTEND_WORKER_TIMING="1",
                 PCC_DIRECT_INDEXED_KERNEL_CAPTURE="1",
                 PCC_DIRECT_INDEXED_KERNEL_EMIT="1",
                 PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE="1",

@@ -307,13 +307,19 @@ def test_environment_preserves_guard_but_drops_experiments(monkeypatch):
     monkeypatch.setenv("PCC_CURRENT_PCC1", "/unrelated/compiler")
     monkeypatch.setenv("PCC_WORKER_TREE_BUDGET_BYTES", "2147483648")
     monkeypatch.setenv("PCC_WORKER_TREE_STATE_PATH", "/guard/state.tsv")
+    monkeypatch.setenv("PCC_WORKER_TREE_REFRESH", "/guard/state.tsv")
     monkeypatch.setenv("LC_ALL", "unrelated")
     env = ci.environment(Path("/core"), Path("/runtime.a"))
     assert "PCC_DISABLE_BULK_GENERATOR_FRAME_INIT" not in env and "PCC_CURRENT_PCC1" not in env
     assert "LC_ALL" not in env
     assert env["PCC_WORKER_TREE_BUDGET_BYTES"] == "2147483648"
     assert env["PCC_WORKER_TREE_STATE_PATH"] == "/guard/state.tsv"
+    assert env["PCC_WORKER_TREE_REFRESH"] == "/guard/state.tsv"
     assert env["PCC_WITH_THREADS"] == "1" and env["PCC_REFCOUNT_KIND"] == "atomic"
+    monkeypatch.setenv("PCC_WORKER_TREE_REFRESH", "/another/guard.tsv")
+    unrelated = ci.environment(Path("/core"), Path("/runtime.a"))
+    assert "PCC_WORKER_TREE_REFRESH" not in unrelated
+    assert unrelated["PCC_WORKER_TREE_STATE_PATH"] == "/guard/state.tsv"
 
 
 def test_native_compile_route_preserves_default_error_edges_without_changing_admission(tmp_path):
@@ -324,6 +330,7 @@ def test_native_compile_route_preserves_default_error_edges_without_changing_adm
     assert admitted == before
     assert {key: value for key, value in actual.items() if key not in before or before[key] != value} == {
         "PCC_RUNTIME_CC": "/usr/bin/false", "PCC_HOST_PYTHON": str(tmp_path / "forbidden-host-python"),
+        "PCC_PY_FRONTEND_WORKER_TIMING": "1",
         "PCC_DIRECT_INDEXED_KERNEL_CAPTURE": "1", "PCC_DIRECT_INDEXED_KERNEL_EMIT": "1",
         "PCC_DIRECT_INDEXED_KERNEL_RELEASE_FRONTEND": "1", "PCC_DIRECT_INDEXED_KERNEL_FUSE_USES": "1",
         "PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK": "1",
