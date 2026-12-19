@@ -66,6 +66,8 @@ def native_compile_environment(admitted_environment, output):
     Either explicit kernel selector suppresses all defaults in
     select_direct_indexed_route, including shared error landings. Record
     all three settings for both the cleanup and the measured application.
+    Use the bootstrap's fused use collection and frontend retirement so
+    the backend need not retain the source graph. Reject any fallback.
     """
     return dict(admitted_environment,
                 PCC_RUNTIME_CC="/usr/bin/false",
@@ -73,6 +75,9 @@ def native_compile_environment(admitted_environment, output):
                 PCC_DIRECT_INDEXED_KERNEL_CAPTURE="1",
                 PCC_DIRECT_INDEXED_KERNEL_EMIT="1",
                 PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE="1",
+                PCC_DIRECT_INDEXED_KERNEL_FUSE_USES="1",
+                PCC_DIRECT_INDEXED_KERNEL_RELEASE_FRONTEND="1",
+                PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK="1",
                 PCC_DIRECT_INDEXED_NATIVE_OBJECT="1")
 
 

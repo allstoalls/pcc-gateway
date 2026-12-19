@@ -111,6 +111,9 @@ def orchestration(tmp_path, monkeypatch):
         assert env["PCC_RUNTIME_CC"] == "/usr/bin/false"
         assert not Path(env["PCC_HOST_PYTHON"]).exists()
         assert env["PCC_DIRECT_INDEXED_KERNEL_CAPTURE"] == env["PCC_DIRECT_INDEXED_KERNEL_EMIT"] == "1"
+        assert env["PCC_DIRECT_INDEXED_KERNEL_RELEASE_FRONTEND"] == "1"
+        assert env["PCC_DIRECT_INDEXED_KERNEL_FUSE_USES"] == "1"
+        assert env["PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK"] == "1"
         assert env["PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE"] == "1"
         calls.append("cleanup")
         return {"artifact": str(canary), "artifact_sha256": ci.sha(canary)}
@@ -128,6 +131,9 @@ def orchestration(tmp_path, monkeypatch):
         assert kwargs["pending_completion"] is True
         assert "PCC_DISABLE_BULK_GENERATOR_FRAME_INIT" not in kwargs["environment"]
         assert kwargs["environment"]["PCC_DIRECT_INDEXED_NATIVE_OBJECT"] == "1"
+        assert kwargs["environment"]["PCC_DIRECT_INDEXED_KERNEL_RELEASE_FRONTEND"] == "1"
+        assert kwargs["environment"]["PCC_DIRECT_INDEXED_KERNEL_FUSE_USES"] == "1"
+        assert kwargs["environment"]["PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK"] == "1"
         assert kwargs["environment"]["PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE"] == "1"
         calls.append("compare")
         measured = matrix(artifact)
@@ -319,6 +325,8 @@ def test_native_compile_route_preserves_default_error_edges_without_changing_adm
     assert {key: value for key, value in actual.items() if key not in before or before[key] != value} == {
         "PCC_RUNTIME_CC": "/usr/bin/false", "PCC_HOST_PYTHON": str(tmp_path / "forbidden-host-python"),
         "PCC_DIRECT_INDEXED_KERNEL_CAPTURE": "1", "PCC_DIRECT_INDEXED_KERNEL_EMIT": "1",
+        "PCC_DIRECT_INDEXED_KERNEL_RELEASE_FRONTEND": "1", "PCC_DIRECT_INDEXED_KERNEL_FUSE_USES": "1",
+        "PCC_DIRECT_INDEXED_KERNEL_REQUIRE_ZERO_FALLBACK": "1",
         "PCC_DIRECT_INDEXED_NATIVE_OBJECT": "1", "PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE": "1",
     }
     assert actual["PCC_WORKER_TREE_BUDGET_BYTES"] == "2147483648"
@@ -466,7 +474,7 @@ def test_source_gate_preserves_exact_default_selection_without_building(orchestr
         calls.append("source-tests")
         assert output == args.output and name == "verifier-contracts"
         assert nodes == build.SOURCE_TESTS
-        assert kwargs == {"counts": (169, 39, 21, 22), "timeout": 120}
+        assert kwargs == {"counts": (178, 40, 21, 22), "timeout": 120}
         assert "PCC_RUNTIME_ARCHIVE" not in env and env["PCC_TEST_NO_NATIVE_PROVISIONING"] == "1"
         return ["synthetic selected node"]
     gate = SimpleNamespace(environment=lambda: ci.environment(args.pcc_source, Path("unused")),
