@@ -549,7 +549,7 @@ class _NativeTlsRequest(ctypes.Structure):
         else "the v1 provider build supports Darwin and Linux only"
     ),
 )
-def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path) -> None:
+def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path, monkeypatch) -> None:
     """Build/load the real provider; this ABI probe is not an HTTPS claim."""
 
     environment = dict(os.environ)
@@ -600,6 +600,7 @@ def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path) -> None:
     # Stream upgrades explicitly opt out of ALPN. An empty ordinary (HTTP)
     # request must continue to fail, including on Darwin.
     assert request.flags & tls_module.PCC_TLS_CAP_CLIENT_NO_ALPN
+    capabilities = request.flags
     op = tls_module.PCC_TLS_OP_CLIENT_CONTEXT_CREATE
     request = _NativeTlsRequest(struct_size=160, abi_version=1, operation=op)
     assert call(op, ctypes.byref(request)) == TLS_ERROR
@@ -614,6 +615,85 @@ def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path) -> None:
     assert request.primary
     request.operation = tls_module.PCC_TLS_OP_CONTEXT_FREE
     assert call(request.operation, ctypes.byref(request)) == TLS_CLOSED
+
+    _exercise_stream_upgrade(tmp_path, monkeypatch, call, capabilities)
+
+
+def _exercise_stream_upgrade(tmp_path, monkeypatch, call, capabilities):
+    """Drive the real provider with host storage, scheduling and a TLS peer."""
+    import select
+    import socket
+    import ssl
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from test_gateway_tls_client import RawAbiModel
+    from pcc_gateway.tls_client import NativeTlsClient
+
+    class HostTransport:
+        native_virtual_threads = False
+
+        def now_ms(self):
+            return int(time.monotonic() * 1000)
+
+        def wait(self, fd, events, timeout):
+            select.select([fd] if events == 1 else [], [fd] if events == 4 else [],
+                          [], timeout / 1000)
+
+        def close(self, fd):
+            os.close(fd)
+            return 0
+
+    cert = tmp_path / "server.crt"
+    key = tmp_path / "server.key"
+    prefix = os.environ.get("PCC_OPENSSL_PREFIX")
+    openssl = str(Path(prefix) / "bin/openssl") if prefix else "openssl"
+    subprocess.run([openssl, "req", "-newkey", "rsa:2048", "-x509", "-nodes",
+                    "-days", "1", "-subj", "/CN=localhost", "-addext",
+                    "subjectAltName=DNS:localhost", "-keyout", str(key), "-out", str(cert)],
+                   timeout=15, check=True, capture_output=True)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+
+    def peer(sock):
+        with sock:
+            sock.settimeout(5)
+            assert sock.recv(7, socket.MSG_WAITALL) == b"upgrade"
+            sock.sendall(b"S")
+            with server.wrap_socket(sock, server_side=True) as channel:
+                assert channel.selected_alpn_protocol() is None
+                assert channel.recv(1) == b"x"
+                channel.sendall(b"y")
+                channel.unwrap().close()
+
+    # Reuse only the raw memory shims. The dispatcher is the actual dylib/so
+    # probed above, including context creation, verification and all TLS I/O.
+    model = RawAbiModel(monkeypatch)
+    model.provider.capabilities = capabilities
+    monkeypatch.setattr(tls_module, "call_i64_i64_ptr",
+                        lambda entry, op, address: call(
+                            op, ctypes.cast(address, ctypes.POINTER(_NativeTlsRequest))))
+    config = tls_module.TlsClientConfig("localhost", str(cert), alpn=None)
+    context = tls_module.TlsClientContext(model.provider, config)
+    transport = HostTransport()
+    client = NativeTlsClient(context, transport=transport)
+    try:
+        local, remote = socket.socketpair()
+        with ThreadPoolExecutor(max_workers=1) as pool, local:
+            response = pool.submit(peer, remote)
+            local.settimeout(5)
+            local.sendall(b"upgrade")
+            assert local.recv(1) == b"S"
+            local.setblocking(False)
+            deadline = transport.now_ms() + 5000
+            client.start_tls(local.detach(), deadline)
+            client.write_all(b"x", deadline)
+            assert client.read(1, deadline) == b"y"
+            client.shutdown(deadline)
+            response.result(timeout=6)
+    finally:
+        client.close()
+        context.close()
+    assert model.provider._active_sessions == model.provider._active_contexts == 0
 
 
 def test_registry_rejects_unnamed_versionless_or_unlabeled_provider() -> None:

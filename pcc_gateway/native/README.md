@@ -186,10 +186,19 @@ lease cleanup and the explicit native probe bring the final set to 72 passing
 cases. The unchanged-module owned-IR diagnostic
 stopped at the compiler's slot-call ownership boundary for a conditional
 keyword argument in `tls.py`; `tls_client.py` and `server.py` were not reached.
-No provider build, native handshake, actual certificate validation, socket
-execution, five-GC lifetime qualification, or performance measurement has run
-for this candidate. The Makefile's default host `cc` remains an explicit build
-ownership gap and must not count as a native pcc1-owned build.
+The opt-in host probe now also builds the provider, loads it with ctypes
+and performs an in-band upgrade with a local TLS peer. It verifies the DNS
+SAN, exchanges bytes, shuts down and checks handle counts. The host supplies
+raw storage and readiness. This gate does not qualify the native virtual
+thread client, pcc1 provider build, HTTP behavior or performance.
+
+```sh
+PCC_RUN_OPENSSL_TLS_PROVIDER=1 uv run pytest -x -m integration \
+  tests/test_gateway_tls_provider.py::test_openssl_provider_build_and_host_loader_probe
+```
+
+Use `PCC_OPENSSL_PREFIX` to select OpenSSL 3 for this gate. The Makefile
+still uses external `cc`.
 
 There are two concrete core substrate blockers beyond the compiler operand
 regression: the production static Linux runtime includes
