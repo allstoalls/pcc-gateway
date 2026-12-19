@@ -111,6 +111,7 @@ def orchestration(tmp_path, monkeypatch):
         assert env["PCC_RUNTIME_CC"] == "/usr/bin/false"
         assert not Path(env["PCC_HOST_PYTHON"]).exists()
         assert env["PCC_DIRECT_INDEXED_KERNEL_CAPTURE"] == env["PCC_DIRECT_INDEXED_KERNEL_EMIT"] == "1"
+        assert env["PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE"] == "1"
         calls.append("cleanup")
         return {"artifact": str(canary), "artifact_sha256": ci.sha(canary)}
 
@@ -127,6 +128,7 @@ def orchestration(tmp_path, monkeypatch):
         assert kwargs["pending_completion"] is True
         assert "PCC_DISABLE_BULK_GENERATOR_FRAME_INIT" not in kwargs["environment"]
         assert kwargs["environment"]["PCC_DIRECT_INDEXED_NATIVE_OBJECT"] == "1"
+        assert kwargs["environment"]["PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE"] == "1"
         calls.append("compare")
         measured = matrix(artifact)
         measured.update(status="PENDING_PROCESS_CLEANUP", complete=False)
@@ -308,7 +310,7 @@ def test_environment_preserves_guard_but_drops_experiments(monkeypatch):
     assert env["PCC_WITH_THREADS"] == "1" and env["PCC_REFCOUNT_KIND"] == "atomic"
 
 
-def test_native_compile_route_matches_platform_canary_without_changing_admission(tmp_path):
+def test_native_compile_route_preserves_default_error_edges_without_changing_admission(tmp_path):
     admitted = {"PCC_RUNTIME_CC": "pcc", "PCC_WORKER_TREE_BUDGET_BYTES": "2147483648",
                 "PCC_PYTHON_IR_PASSES": "off", "PCC_RUNTIME_ARCHIVE": "/exact/runtime.a"}
     before = dict(admitted)
@@ -317,7 +319,7 @@ def test_native_compile_route_matches_platform_canary_without_changing_admission
     assert {key: value for key, value in actual.items() if key not in before or before[key] != value} == {
         "PCC_RUNTIME_CC": "/usr/bin/false", "PCC_HOST_PYTHON": str(tmp_path / "forbidden-host-python"),
         "PCC_DIRECT_INDEXED_KERNEL_CAPTURE": "1", "PCC_DIRECT_INDEXED_KERNEL_EMIT": "1",
-        "PCC_DIRECT_INDEXED_NATIVE_OBJECT": "1",
+        "PCC_DIRECT_INDEXED_NATIVE_OBJECT": "1", "PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE": "1",
     }
     assert actual["PCC_WORKER_TREE_BUDGET_BYTES"] == "2147483648"
     assert actual["PCC_PYTHON_IR_PASSES"] == "off"

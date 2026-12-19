@@ -61,18 +61,18 @@ def environment(core, runtime):
 
 
 def native_compile_environment(admitted_environment, output):
-    """Use the platform producer's native-canary emission route explicitly.
+    """Select PCC's complete default direct route for native applications.
 
-    The baseline admission profile is unchanged. Capture/emission select the
-    owned indexed path rather than the ordinary text render/parse path; native
-    object output is the producer's existing default. No diagnostic pass,
-    deferred owner or larger resource budget is introduced.
+    Either explicit kernel selector suppresses all defaults in
+    select_direct_indexed_route, including shared error landings. Record
+    all three settings for both the cleanup and the measured application.
     """
     return dict(admitted_environment,
                 PCC_RUNTIME_CC="/usr/bin/false",
                 PCC_HOST_PYTHON=str(output / "forbidden-host-python"),
                 PCC_DIRECT_INDEXED_KERNEL_CAPTURE="1",
                 PCC_DIRECT_INDEXED_KERNEL_EMIT="1",
+                PCC_DIRECT_INLINE_ERROR_EDGE_CAPTURE="1",
                 PCC_DIRECT_INDEXED_NATIVE_OBJECT="1")
 
 
