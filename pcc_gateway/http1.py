@@ -630,8 +630,8 @@ _REASONS = {
 }
 
 
-def _append_output_header(output: bytearray, name: str, value: str, trailer: bool) -> None:
-    """Write the exact octets checked here, including for string subclasses."""
+def _append_output_header(output: list, name: str, value: str, trailer: bool) -> None:
+    """Append the exact octets checked here, including for string subclasses."""
     try:
         name_bytes = name.encode("utf-8")
         value_bytes = _latin1_bytes(value)
@@ -649,10 +649,10 @@ def _append_output_header(output: bytearray, name: str, value: str, trailer: boo
             "response-framing-owned",
             "response framing headers belong to the gateway encoder",
         )
-    output.extend(name_bytes)
-    output.extend(b": ")
-    output.extend(value_bytes)
-    output.extend(b"\r\n")
+    output.append(name_bytes)
+    output.append(b": ")
+    output.append(value_bytes)
+    output.append(b"\r\n")
 
 
 class Http1ResponseEncoder:
@@ -669,17 +669,17 @@ class Http1ResponseEncoder:
         if content_length >= 0 and chunked:
             raise ValueError("response cannot be both fixed-length and chunked")
         reason = _REASONS.get(status, "")
-        output = bytearray(("HTTP/1.1 " + str(status) + " " + reason + "\r\n").encode("utf-8"))
+        output = [("HTTP/1.1 " + str(status) + " " + reason + "\r\n").encode("utf-8")]
         for name, value in headers:
             _append_output_header(output, name, value, False)
         if content_length >= 0:
-            output.extend(("Content-Length: " + str(content_length) + "\r\n").encode("utf-8"))
+            output.append(("Content-Length: " + str(content_length) + "\r\n").encode("utf-8"))
         if chunked:
-            output.extend(b"Transfer-Encoding: chunked\r\n")
+            output.append(b"Transfer-Encoding: chunked\r\n")
         if not keep_alive:
-            output.extend(b"Connection: close\r\n")
-        output.extend(b"\r\n")
-        return bytes(output)
+            output.append(b"Connection: close\r\n")
+        output.append(b"\r\n")
+        return b"".join(output)
 
     def chunk(self, data: bytes) -> bytes:
         if len(data) == 0:
@@ -689,8 +689,8 @@ class Http1ResponseEncoder:
     def end_chunks(self, trailers: list[tuple[str, str]] = None) -> bytes:
         if trailers is None:
             trailers = []
-        output = bytearray(b"0\r\n")
+        output = [b"0\r\n"]
         for name, value in trailers:
             _append_output_header(output, name, value, True)
-        output.extend(b"\r\n")
-        return bytes(output)
+        output.append(b"\r\n")
+        return b"".join(output)

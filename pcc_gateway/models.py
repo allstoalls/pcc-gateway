@@ -479,17 +479,13 @@ class Response:
 
     @classmethod
     def text(cls, body: str, status: int = 200, headers=None):
-        if headers is None:
-            headers = []
-        headers = list(headers)
+        headers = [] if headers is None else list(headers)
         headers.append(("content-type", "text/plain; charset=utf-8"))
         return cls(status, body.encode("utf-8"), headers)
 
     @classmethod
     def json(cls, value, status: int = 200, headers=None):
-        if headers is None:
-            headers = []
-        headers = list(headers)
+        headers = [] if headers is None else list(headers)
         headers.append(("content-type", "application/json"))
         body = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         return cls(status, body, headers)

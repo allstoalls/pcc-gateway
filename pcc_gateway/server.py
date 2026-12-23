@@ -51,6 +51,7 @@ from .lifecycle import (
     STATE_RUNNING,
     STATE_STOPPED,
 )
+from .models import BodyStream, Cancellation, Request, Response
 from .proxy import ProxyTransportPlan, proxy_failure_status
 from .proxy_http1 import (
     ProxyDeadline,
@@ -493,9 +494,10 @@ class GatewayConnection:
         self.write_deadline_ms = -1
 
     def now_ms(self) -> int:
-        if self.transport is None:
+        transport = self.transport
+        if transport is None:
             return 0
-        return self.transport.now_ms()
+        return transport.now_ms()
 
     def _queue_bytes(self, data: bytes) -> None:
         if not data:
@@ -855,8 +857,6 @@ class GatewayConnection:
         self._queue_bytes(self.encoder.chunk(data))
 
     def _begin_request(self, head: RequestHead) -> None:
-        from pcc_gateway.models import BodyStream, Cancellation, Request
-
         if self.current_request is not None:
             raise Http1Error(400, "overlapping-request", "request body overlaps")
         deadline = self.now_ms() + self.config.http1.body_timeout_ms
@@ -916,8 +916,6 @@ class GatewayConnection:
                 self.current_admitted = False
 
     def _response_payload(self, request, response) -> bytes:
-        from pcc_gateway.models import Response
-
         if not isinstance(response, Response):
             response = Response.text("internal server error", 500)
 
@@ -967,8 +965,6 @@ class GatewayConnection:
 
     def _complete_local_handler_response(self, request, response) -> None:
         """Publish one joined local child result and retire its admission."""
-        from pcc_gateway.models import Response
-
         if not isinstance(response, Response):
             response = Response.text("internal server error", 500)
         status_without_body = (
@@ -1026,8 +1022,6 @@ class GatewayConnection:
             self.close_after_flush = True
 
     def _finish_request(self) -> None:
-        from pcc_gateway.models import Response
-
         request = self.current_request
         admitted = self.current_admitted
         self.current_request = None
@@ -1319,8 +1313,6 @@ class GatewayConnection:
 
     def _drive_pending_local(self) -> bool:
         """Poll once; terminal children are joined before publishing output."""
-        from pcc_gateway.models import Response
-
         request = self.pending_local_request
         thread = self.pending_local_thread
         if request is None or thread is None:
@@ -1438,8 +1430,6 @@ class GatewayConnection:
             raise first_error
 
     def _fail_http(self, error: Http1Error) -> None:
-        from pcc_gateway.models import Response
-
         self.lifecycle.metrics.add("parser_errors")
         cleanup_error = None
         try:
@@ -1475,8 +1465,6 @@ class GatewayConnection:
             or phase == "header"
             or self.current_request is not None
         ):
-            from pcc_gateway.models import Response
-
             self._abort_current_request("request deadline exceeded")
             if len(self.output) == 0:
                 request = _SyntheticRequest()
@@ -2291,8 +2279,6 @@ def _proxy_exchange_attempt(connection: GatewayConnection, plan, pool, attempt: 
 
 def _run_gateway_proxy(connection: GatewayConnection) -> None:
     """Drive a pending proxy plan and translate pre-commit failures."""
-    from pcc_gateway.models import Response
-
     plan = connection.pending_proxy
     request = connection.pending_proxy_request
     if plan is None or request is None:

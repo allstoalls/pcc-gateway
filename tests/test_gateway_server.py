@@ -10,7 +10,6 @@ import pytest
 import pcc
 import pcc_gateway.server as gateway_server_module
 import pcc.virtual_thread as virtual_thread
-import pcc_gateway.models as gateway_models
 
 from pcc_gateway.config import BufferLimits, Http1Limits, ListenerConfig
 from pcc_gateway.control import GatewayControlHostModel, GatewayProcessControl
@@ -1586,7 +1585,7 @@ def test_proxy_parser_4xx_takes_pending_owner_without_appending_502(
             self.close_calls += 1
             super().close()
 
-    monkeypatch.setattr(gateway_models, "BodyStream", TrackingBody)
+    monkeypatch.setattr(gateway_server_module, "BodyStream", TrackingBody)
     hooks = RecordingHooks()
     transport = ProxyFakeTransport()
     # This is observed while the early proxy waits for another chunk.  The

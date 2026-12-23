@@ -162,6 +162,16 @@ def split_target(target: str):
 def normalize_path(path: str) -> str:
     if not path.startswith("/"):
         raise ValueError("origin-form path must start with '/'")
+    if (
+        type(path) is str
+        and "//" not in path
+        and "/." not in path
+        and "\\" not in path
+        and "\x00" not in path
+        and (len(path) == 1 or not path.endswith("/"))
+    ):
+        # No empty, dot or unsafe segment: the path is its own normal form.
+        return path
     output = []
     for segment in path.split("/")[1:]:
         if segment == "" or segment == ".":
@@ -179,10 +189,9 @@ def normalize_path(path: str) -> str:
 
 def _path_values(path: str):
     normalized = normalize_path(path)
-    values = normalized.split("/")[1:]
-    if values == [""]:
-        values = []
-    return values
+    if normalized == "/":
+        return []
+    return normalized.split("/")[1:]
 
 
 def _match_segments(route: Route, path: str):

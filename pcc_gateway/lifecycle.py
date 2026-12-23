@@ -286,10 +286,13 @@ class GatewayMetrics:
             self._lock.release()
 
     def _add_unlocked(self, name: str, amount: int = 1) -> int:
-        if name not in self._values:
+        values = self._values
+        current = values.get(name)
+        if current is None:
             raise KeyError("unbounded gateway metric label rejected")
-        self._values[name] += amount
-        return self._values[name]
+        current += amount
+        values[name] = current
+        return current
 
     def _get_unlocked(self, name: str) -> int:
         return self._values[name]

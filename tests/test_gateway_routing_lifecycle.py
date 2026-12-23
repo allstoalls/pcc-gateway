@@ -121,3 +121,38 @@ def test_path_subclass_callbacks_are_not_cached_between_candidates():
                      Route("GET", "/wanted/{id}", _handler)))
     assert router.match("GET", Path("/wanted/42")).params == {"id": "42"}
     assert len(calls) == 2
+
+
+def test_normalize_path_agrees_with_the_segment_walk() -> None:
+    """A path in normal form comes back as it is; every other is rebuilt."""
+    import itertools
+
+    from pcc_gateway import routing
+
+    def walked(path):
+        kept = []
+        for segment in path.split("/")[1:]:
+            if segment in ("", "."):
+                continue
+            if segment == "..":
+                if not kept:
+                    return ValueError
+                kept.pop()
+            elif "\x00" in segment or "\\" in segment:
+                return ValueError
+            else:
+                kept.append(segment)
+        return "/" + "/".join(kept)
+
+    def normalized(path):
+        try:
+            return routing.normalize_path(path)
+        except ValueError:
+            return ValueError
+
+    pieces = ("", ".", "..", "a", ".a", "a.", "...", "b\\", "\x00")
+    for count in range(4):
+        for segments in itertools.product(pieces, repeat=count):
+            path = "/" + "/".join(segments)
+            assert normalized(path) == walked(path), path
+    assert normalized("a/b") is ValueError and normalized("") is ValueError
