@@ -311,8 +311,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if sys.version_info[:3] != (3, 15, 0) or sys.version_info.releaselevel != "candidate" or sys.version_info.serial != 1:
-        parser.error("the matched baseline requires CPython 3.15.0rc1")
+    if sys.version_info[:4] != (3, 15, 3, "final"):
+        parser.error("the matched baseline requires CPython 3.15.3")
     widths = [int(value) for value in args.concurrency.split(",")]
     delays = [int(value) for value in args.delays.split(",")]
     if min(widths) <= 0 or min(delays) < 0 or max(delays) > 1000 or args.rounds <= 0 or args.repeats <= 0:

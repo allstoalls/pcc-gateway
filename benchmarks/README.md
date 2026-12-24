@@ -1,7 +1,7 @@
 # Reproduce and interpret benchmarks
 
 The scripts and each run's receipts define the workload and execution path.
-Use Python **3.15.0rc1**, a compatible compiler/runtime pair, a quiet machine
+Use Python **3.15.3**, a compatible compiler/runtime pair, a quiet machine
 and a new output name. The runners acquire the core performance lock and
 reject source/archive changes during a measurement.
 
@@ -192,7 +192,7 @@ following is a bounded three-arm comparison (four with CPython gather):
 
 ```bash
 # Set these to the qualified artifacts, not an older installed compiler.
-: "${PCC_PYTHON:?CPython 3.15.0rc1 executable}"
+: "${PCC_PYTHON:?CPython 3.15.3 executable}"
 : "${PCC_HOST:?host entry running python -m pcc with automatic pcc1 disabled}"
 : "${PCC_NATIVE:?current pcc1 executable}"
 : "${PCC_SOURCE:?frozen compiler source}"
@@ -358,7 +358,7 @@ Stage1 claim to a fixed-point qualification.
 
 Start with a separately named functional/small-load smoke, under a 120-second /
 2-GiB process-tree watchdog with `--no-performance-lock` because this runner owns
-the lock. The runner requires CPython **3.15.0rc1**:
+the lock. The runner requires CPython **3.15.3**:
 
 ```bash
 "$PCC_PYTHON" benchmarks/http_compare.py \

@@ -14,7 +14,7 @@ serializes its own runs and never cancels an active native comparison.
 
 ## What executes
 
-Before bootstrap, CPython 3.15.0rc1 runs the 175 exact platform-admission,
+Before bootstrap, CPython 3.15.3 runs the 175 exact platform-admission,
 shared-bootstrap, failure-receipt and Stage1 build-tool controls. The frozen
 test-only core lock subset is checked, and the core helper preserves its
 default six-worker/loadgroup schedule, 120-second / 16-GiB guard, exact test
@@ -28,7 +28,7 @@ counts and zero-skip requirement. These are source controls, not native proof.
 3. The portable verifier checks the full clean source closure, compiler,
    runtime members/configuration, native canary, logs and resource receipts.
    Compiler and runtime bytes are retained before the hosted runner disappears.
-4. With CPython 3.15.0rc1 as the asyncio baseline, the selected native compiler
+4. With CPython 3.15.3 as the asyncio baseline, the selected native compiler
    builds and executes the structured failure/cancellation/rejected-fork canary.
    It then builds the ordinary `benchmark_native.py`. Both emitted programs
    must be static ELF artifacts. Host Python and runtime rebuilding are disabled

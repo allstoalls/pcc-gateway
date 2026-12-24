@@ -7,7 +7,7 @@ check does not establish native pcc1 execution or that pcc1 beats asyncio.
 
 `.github/workflows/host-ci.yml` runs on pull requests, pushes to `main`, and
 manual dispatch. It uses the exact CPython version in `.python-version`
-(currently `3.15.0rc1`) and the immutable PCC commit/tree in
+(currently `3.15.3`) and the immutable PCC commit/tree in
 `.ci/pcc-source.json`. GitHub Actions are commit-pinned. The hash-locked
 pytest-only subset in `.ci/requirements.txt` comes from `uv.lock`; CI imports
 PCC and gateway directly from source instead of installing their build hooks.

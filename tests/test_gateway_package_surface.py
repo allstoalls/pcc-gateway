@@ -166,7 +166,8 @@ def test_gateway_source_imports_only_compiler_owned_or_native_stdlib_seams() -> 
     }
     assert stdlib_dependencies <= {"json", "os", "threading"}
     for module_name in stdlib_dependencies:
-        assert (PCC_CORE / "pcc" / "stdlib" / (module_name + ".py")).is_file()
+        provider = PCC_CORE / "pcc" / "stdlib" / module_name
+        assert provider.with_suffix(".py").is_file() or (provider / "__init__.py").is_file()
 
 
 def test_external_web_application_closes_over_every_gateway_source_module(

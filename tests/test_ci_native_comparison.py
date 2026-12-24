@@ -67,7 +67,7 @@ def orchestration(tmp_path, monkeypatch):
     monkeypatch.setattr(ci, "ROOT", root)
     monkeypatch.setattr(ci.sys, "platform", "linux")
     monkeypatch.setattr(ci.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(ci, "interpreter_identity", lambda: {"version": "synthetic 3.15.0rc1"})
+    monkeypatch.setattr(ci, "interpreter_identity", lambda: {"version": "synthetic 3.15.3"})
 
     def source(path, expected=None):
         if expected is not None:
@@ -511,7 +511,7 @@ def test_native_workflow_is_pinned_bounded_and_retains_real_binary_bytes():
     assert "steps.pcc.outputs.tree" in text
     assert "contents: read" in text and "secrets." not in text
     assert "cancel-in-progress: false" in text and "timeout-minutes: 360" in text
-    assert "python-version: '3.13'" in text and "python-version: '3.15.0-rc.1'" in text
+    assert "python-version: '3.13'" in text and "python-version: '3.15.3'" in text
     assert "--require-hashes" in text and "persist-credentials: false" in text
     assert "ci_native_build.py" in text and "ci_native_comparison.py" in text
     assert "if: always()" in text and "bootstrap/shared/pcc1" in text

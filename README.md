@@ -49,7 +49,7 @@ print(response.status, response.read_all())
 
 ## Develop and test
 
-Clone `pcc` beside `pcc-gateway`. Both projects use **Python 3.15.0rc1**;
+Clone `pcc` beside `pcc-gateway`. Both projects use **Python 3.15.3**;
 uv resolves the compiler from `../pcc`.
 
 ```bash

@@ -37,12 +37,12 @@ def test_workflow_is_host_only_source_pinned_and_always_retains_evidence():
 def test_installer_semver_spelling_matches_exact_declared_python():
     text = (ROOT / ".github/workflows/host-ci.yml").read_text()
     declared = (ROOT / ".python-version").read_text().strip()
-    # The pinned setup-python action otherwise normalizes rc1 to -rc1,
-    # which cannot match the official python-versions manifest's -rc.1.
-    match = re.fullmatch(r"(\d+\.\d+\.\d+)(a|b|rc)(\d+)", declared)
+    match = re.fullmatch(r"(\d+\.\d+\.\d+)(?:(a|b|rc)(\d+))?", declared)
     assert match is not None
     base, release, number = match.groups()
-    expected = f"{base}-{release}.{number}"
+    # The pinned setup-python action otherwise normalizes rc1 to -rc1,
+    # which cannot match the official python-versions manifest's -rc.1.
+    expected = f"{base}-{release}.{number}" if release else base
     assert f"python-version: '{expected}'" in text
     assert "python-version-file:" not in text
 
@@ -63,7 +63,7 @@ def test_requirements_are_the_frozen_pytest_only_subset():
 def test_declared_python_mismatch_fails_before_import_or_build(monkeypatch):
     monkeypatch.setattr(ci.platform, "python_implementation", lambda: "CPython")
     monkeypatch.setattr(ci.platform, "python_version", lambda: "3.13.5")
-    with pytest.raises(ValueError, match="requires CPython 3.15.0rc1"):
+    with pytest.raises(ValueError, match="requires CPython 3.15.3"):
         ci.interpreter_identity()
 
 
