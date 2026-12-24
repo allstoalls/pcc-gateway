@@ -40,9 +40,12 @@
 
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/sslerr.h>
 #include <openssl/tls1.h>
+#include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 
@@ -162,6 +165,95 @@ static int pcc_tls_attach_client_socket(pcc_openssl_connection *connection, int 
     return 1;
 }
 #endif
+
+/* SHA-256 digests of SubjectPublicKeyInfo values that are never accepted, even
+ * when the trust store still leads to them.  Matching the key instead of the
+ * certificate also covers cross-signed certificates that reuse it.  These are
+ * the entries of CPython 3.15.3's Modules/_ssl/distrusted_spki.h: compromised
+ * eMudhra intermediates, https://github.com/python/cpython/issues/160040.
+ * Print the digest of another certificate's key with:
+ *   openssl x509 -in cert.pem -noout -pubkey |
+ *       openssl pkey -pubin -outform DER | openssl dgst -sha256
+ */
+static const unsigned char pcc_tls_distrusted_keys[][SHA256_DIGEST_LENGTH] = {
+    /* CN=EM OV TLS CA - G3B,O=eMudhra BV,C=NL */
+    {0x43, 0xbf, 0xfa, 0x19, 0xd6, 0xef, 0x65, 0x14, 0x51, 0xf6, 0x84,
+     0x1e, 0x01, 0x99, 0x31, 0xe9, 0x6f, 0x6f, 0x2e, 0xae, 0xff, 0x28,
+     0xab, 0x4b, 0x6f, 0x1c, 0xe4, 0x57, 0x6d, 0xe2, 0x71, 0x7b},
+    /* CN=EM DV TLS CA - G3C,O=eMudhra Inc,C=US */
+    {0x49, 0xdd, 0x35, 0x3d, 0xc2, 0xb9, 0x19, 0xa3, 0x77, 0x06, 0x45,
+     0x11, 0x7d, 0x0e, 0x60, 0xc1, 0x61, 0x15, 0xe7, 0xd1, 0xbc, 0x25,
+     0x9e, 0xef, 0xe7, 0x34, 0xb0, 0x0e, 0xa4, 0x34, 0xfe, 0x5f},
+    /* CN=EM EV TLS CA - G3C,O=eMudhra Inc,C=US */
+    {0x5c, 0x06, 0x60, 0xa2, 0xb1, 0x64, 0x91, 0x0d, 0x8f, 0xf5, 0x89,
+     0xc1, 0x8e, 0x14, 0x55, 0x2e, 0x9e, 0x0e, 0xc2, 0x37, 0xdc, 0xef,
+     0xe2, 0xcb, 0x73, 0x6d, 0x41, 0xa4, 0x81, 0x1f, 0x81, 0xa0},
+    /* CN=EM OV TLS CA - G3C,O=eMudhra Inc,C=US */
+    {0x63, 0xec, 0xef, 0xee, 0x43, 0x1d, 0x49, 0x52, 0x3b, 0xc1, 0x13,
+     0x6c, 0x4e, 0x72, 0xd0, 0x20, 0x6a, 0x47, 0x70, 0x86, 0xca, 0xf6,
+     0x06, 0xcd, 0x5c, 0xf0, 0x25, 0x68, 0x6c, 0x10, 0x9c, 0xf8},
+    /* CN=EM OV CS CA - G3C,O=eMudhra Inc,C=US */
+    {0x92, 0xc0, 0x63, 0xd6, 0x7e, 0x8f, 0x14, 0xdb, 0x71, 0xd2, 0x88,
+     0xe1, 0x12, 0x66, 0xff, 0xda, 0xf6, 0x9c, 0xbf, 0x11, 0x5f, 0x7b,
+     0xab, 0x14, 0xf3, 0xbc, 0x2f, 0x68, 0xd2, 0x5e, 0x0e, 0x30},
+    /* CN=EM EV TLS CA - G3B,O=eMudhra BV,C=NL */
+    {0xe0, 0x25, 0x4c, 0x7f, 0xcd, 0xc2, 0x65, 0xe2, 0xf0, 0xf8, 0xa4,
+     0x28, 0xda, 0xbb, 0x75, 0xab, 0x4a, 0xe0, 0x39, 0xb4, 0x87, 0x2d,
+     0x62, 0xf5, 0xee, 0x57, 0xf0, 0x87, 0x7d, 0x5a, 0x8a, 0x41},
+    /* CN=EM DV TLS CA - G3B,O=eMudhra BV,C=NL */
+    {0xeb, 0xed, 0x64, 0x75, 0xc2, 0xc2, 0xd8, 0x0f, 0xcb, 0x19, 0x9f,
+     0x3f, 0xe8, 0xdd, 0x6e, 0x6b, 0x3c, 0xe6, 0x0b, 0x77, 0xeb, 0x15,
+     0xd4, 0xe4, 0x2c, 0x3d, 0xec, 0x0c, 0x6f, 0x5b, 0x51, 0x05},
+    /* CN=EM OV CS CA - G3B,O=eMudhra BV,C=NL */
+    {0xec, 0x4f, 0xfa, 0x1a, 0xd0, 0xac, 0x88, 0x08, 0x13, 0x14, 0xb7,
+     0xaa, 0xff, 0xef, 0x6a, 0x91, 0xf9, 0x7c, 0xd5, 0x72, 0x91, 0xbb,
+     0x5b, 0xa6, 0x86, 0xc5, 0x41, 0x5f, 0x5e, 0xb4, 0xf6, 0xb6},
+};
+
+/* 1 when the certificate's key is distrusted, 0 when it is not, -1 when the
+ * digest could not be computed. */
+static int pcc_tls_key_is_distrusted(const X509 *certificate)
+{
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_length = 0;
+    unsigned char *key = NULL;
+    size_t index;
+    int hashed;
+    int key_length = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(certificate), &key);
+    if (key_length <= 0 || key == NULL)
+        return -1;
+    hashed = EVP_Digest(key, (size_t)key_length, digest, &digest_length,
+                        EVP_sha256(), NULL);
+    OPENSSL_free(key);
+    if (hashed != 1 || digest_length != SHA256_DIGEST_LENGTH)
+        return -1;
+    for (index = 0; index < sizeof(pcc_tls_distrusted_keys)
+                                / sizeof(pcc_tls_distrusted_keys[0]); ++index) {
+        if (memcmp(digest, pcc_tls_distrusted_keys[index],
+                   SHA256_DIGEST_LENGTH) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* OpenSSL calls this for every certificate of the chain it built.  It can only
+ * turn an accepted certificate into a rejected one. */
+static int pcc_tls_verify_certificate(int accepted, X509_STORE_CTX *store)
+{
+    const X509 *certificate;
+    int distrusted;
+    if (!accepted)
+        return 0;
+    certificate = X509_STORE_CTX_get_current_cert(store);
+    if (certificate == NULL)
+        return 1;
+    distrusted = pcc_tls_key_is_distrusted(certificate);
+    if (distrusted == 0)
+        return 1;
+    X509_STORE_CTX_set_error(store, distrusted > 0 ? X509_V_ERR_CERT_REJECTED
+                                                   : X509_V_ERR_UNSPECIFIED);
+    return 0;
+}
 
 static int pcc_tls_reject_private_key_password(char *buffer, int size,
                                                int writing, void *argument)
@@ -464,7 +556,7 @@ static int64_t pcc_tls_context_create(pcc_tls_provider_v1_request *request)
         client_ca_names = NULL;
         SSL_CTX_set_verify(context->ssl_ctx,
                            SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-                           NULL);
+                           pcc_tls_verify_certificate);
         SSL_CTX_set_verify_depth(context->ssl_ctx, 9);
     } else {
         SSL_CTX_set_verify(context->ssl_ctx, SSL_VERIFY_NONE, NULL);
@@ -573,7 +665,8 @@ static int64_t pcc_tls_client_context_create(pcc_tls_provider_v1_request *reques
                      SSL_MODE_ENABLE_PARTIAL_WRITE
                      | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
                      | SSL_MODE_RELEASE_BUFFERS);
-    SSL_CTX_set_verify(context->ssl_ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_verify(context->ssl_ctx, SSL_VERIFY_PEER,
+                       pcc_tls_verify_certificate);
     SSL_CTX_set_verify_depth(context->ssl_ctx, 9);
     error = PCC_TLS_ERR_CERTIFICATE;
     if (ca_path != NULL) {
@@ -682,7 +775,8 @@ static int64_t pcc_tls_client_connection_create(
     if (connection->ssl == NULL)
         goto failed;
     SSL_set_connect_state(connection->ssl);
-    SSL_set_verify(connection->ssl, SSL_VERIFY_PEER, NULL);
+    SSL_set_verify(connection->ssl, SSL_VERIFY_PEER,
+                   pcc_tls_verify_certificate);
     SSL_set_hostflags(connection->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
                                       | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     if (SSL_set1_host(connection->ssl, name) != 1

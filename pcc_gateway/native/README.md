@@ -92,6 +92,20 @@ loader seam is required before claiming that race closed. A successful build
 alone is not live HTTPS evidence; the provider ABI canary and current-pcc1
 HTTPS gate must also complete.
 
+## Distrusted keys
+
+A trust store can keep accepting a compromised certificate authority until its
+own update arrives. The provider therefore rejects a chain when the SHA-256
+digest of any certificate's SubjectPublicKeyInfo is in
+`pcc_tls_distrusted_keys` in `openssl_provider.c`. The check covers the leaf,
+the intermediates and the root, for verified client connections and for client
+certificates of mTLS listeners. A client connection fails with the usual
+certificate error, and there is no switch to turn the check off.
+
+The eight entries are those of CPython 3.15.3: the compromised eMudhra
+intermediates. When a later CPython release changes its list, update this table
+too, rebuild the provider and configure the new library digest.
+
 ## Verified outbound client boundary (candidate)
 
 The same v1 dispatcher has additive `CLIENT_CONTEXT_CREATE` (11) and

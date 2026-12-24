@@ -8,13 +8,17 @@ fixture must never be reported as an HTTPS result.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
+import shutil
 import subprocess
 import sys
 from threading import Barrier, Thread
+import time
 
 import pytest
 
@@ -58,6 +62,10 @@ import pcc
 
 REPO = Path(__file__).resolve().parents[1]
 PCC_CORE = Path(pcc.__file__).resolve().parents[1]
+DISTRUSTED_KEYS_START = (
+    "static const unsigned char "
+    "pcc_tls_distrusted_keys[][SHA256_DIGEST_LENGTH] = {\n"
+)
 PCC1_TLS_ABI_SOURCE = (
     REPO / "tests" / "fixtures" / "gateway" / "current_pcc1_tls_provider_abi.py"
 )
@@ -510,6 +518,12 @@ def test_openssl_provider_source_freezes_crypto_and_ownership_boundary() -> None
     assert "not evidence" in readme
     assert "zero-libc" in readme
 
+    table = provider_source.split(DISTRUSTED_KEYS_START, 1)[1].split("\n};", 1)[0]
+    entries = re.findall(r"\{([^}]*)\}", table)
+    digests = {bytes(int(octet, 16) for octet in entry.split(",")) for entry in entries}
+    assert len(entries) == len(digests) == 8
+    assert {len(digest) for digest in digests} == {32}
+
 
 class _NativeTlsSecondary(ctypes.Union):
     _fields_ = [("pointer", ctypes.c_void_p), ("integer", ctypes.c_int64)]
@@ -540,25 +554,16 @@ class _NativeTlsRequest(ctypes.Structure):
     ]
 
 
-@pytest.mark.integration
-@pytest.mark.pcc_gate(
-    env="PCC_RUN_OPENSSL_TLS_PROVIDER",
-    unavailable=(
-        None
-        if sys.platform in ("darwin", "linux")
-        else "the v1 provider build supports Darwin and Linux only"
-    ),
-)
-def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path, monkeypatch) -> None:
-    """Build/load the real provider; this ABI probe is not an HTTPS claim."""
+def _build_provider(source: Path, output: Path):
+    """Build the provider with its Makefile and return its loaded dispatcher."""
 
     environment = dict(os.environ)
     environment.pop("LC_ALL", None)
     command = [
         environment.get("MAKE", "make"),
         "-C",
-        str(NATIVE_TLS_DIR),
-        "OUT_DIR=" + str(tmp_path),
+        str(source),
+        "OUT_DIR=" + str(output),
     ]
     openssl_prefix = environment.get("PCC_OPENSSL_PREFIX", "").strip()
     if openssl_prefix:
@@ -574,12 +579,62 @@ def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path, monkeypatc
     assert built.returncode == 0, built.stdout + built.stderr
 
     suffix = ".dylib" if sys.platform == "darwin" else ".so"
-    library_path = tmp_path / ("libpcc_tls_openssl" + suffix)
+    library_path = output / ("libpcc_tls_openssl" + suffix)
     assert library_path.is_file()
     library = ctypes.CDLL(str(library_path))
     call = library.pcc_tls_provider_v1_call
     call.argtypes = [ctypes.c_int64, ctypes.POINTER(_NativeTlsRequest)]
     call.restype = ctypes.c_int64
+    return call
+
+
+def _openssl(*arguments) -> bytes:
+    prefix = os.environ.get("PCC_OPENSSL_PREFIX")
+    command = str(Path(prefix) / "bin/openssl") if prefix else "openssl"
+    return subprocess.run([command, *map(str, arguments)], timeout=15, check=True,
+                          capture_output=True).stdout
+
+
+class _HostTransport:
+    native_virtual_threads = False
+
+    def now_ms(self):
+        return int(time.monotonic() * 1000)
+
+    def wait(self, fd, events, timeout):
+        select.select([fd] if events == 1 else [], [fd] if events == 4 else [],
+                      [], timeout / 1000)
+
+    def close(self, fd):
+        os.close(fd)
+        return 0
+
+
+def _real_provider_model(monkeypatch, call, capabilities):
+    """Reuse only the raw memory shims; every dispatch reaches the real library."""
+    from test_gateway_tls_client import RawAbiModel
+
+    model = RawAbiModel(monkeypatch)
+    model.provider.capabilities = capabilities
+    monkeypatch.setattr(tls_module, "call_i64_i64_ptr",
+                        lambda entry, op, address: call(
+                            op, ctypes.cast(address, ctypes.POINTER(_NativeTlsRequest))))
+    return model
+
+
+@pytest.mark.integration
+@pytest.mark.pcc_gate(
+    env="PCC_RUN_OPENSSL_TLS_PROVIDER",
+    unavailable=(
+        None
+        if sys.platform in ("darwin", "linux")
+        else "the v1 provider build supports Darwin and Linux only"
+    ),
+)
+def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path, monkeypatch) -> None:
+    """Build/load the real provider; this ABI probe is not an HTTPS claim."""
+
+    call = _build_provider(NATIVE_TLS_DIR, tmp_path)
 
     assert ctypes.sizeof(_NativeTlsRequest) == 160
     identity = ctypes.create_string_buffer(65)
@@ -621,36 +676,16 @@ def test_openssl_provider_build_and_host_loader_probe(tmp_path: Path, monkeypatc
 
 def _exercise_stream_upgrade(tmp_path, monkeypatch, call, capabilities):
     """Drive the real provider with host storage, scheduling and a TLS peer."""
-    import select
     import socket
     import ssl
-    import time
     from concurrent.futures import ThreadPoolExecutor
-    from test_gateway_tls_client import RawAbiModel
     from pcc_gateway.tls_client import NativeTlsClient
-
-    class HostTransport:
-        native_virtual_threads = False
-
-        def now_ms(self):
-            return int(time.monotonic() * 1000)
-
-        def wait(self, fd, events, timeout):
-            select.select([fd] if events == 1 else [], [fd] if events == 4 else [],
-                          [], timeout / 1000)
-
-        def close(self, fd):
-            os.close(fd)
-            return 0
 
     cert = tmp_path / "server.crt"
     key = tmp_path / "server.key"
-    prefix = os.environ.get("PCC_OPENSSL_PREFIX")
-    openssl = str(Path(prefix) / "bin/openssl") if prefix else "openssl"
-    subprocess.run([openssl, "req", "-newkey", "rsa:2048", "-x509", "-nodes",
-                    "-days", "1", "-subj", "/CN=localhost", "-addext",
-                    "subjectAltName=DNS:localhost", "-keyout", str(key), "-out", str(cert)],
-                   timeout=15, check=True, capture_output=True)
+    _openssl("req", "-newkey", "rsa:2048", "-x509", "-nodes", "-days", "1",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+             "-keyout", key, "-out", cert)
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(cert, key)
 
@@ -665,16 +700,10 @@ def _exercise_stream_upgrade(tmp_path, monkeypatch, call, capabilities):
                 channel.sendall(b"y")
                 channel.unwrap().close()
 
-    # Reuse only the raw memory shims. The dispatcher is the actual dylib/so
-    # probed above, including context creation, verification and all TLS I/O.
-    model = RawAbiModel(monkeypatch)
-    model.provider.capabilities = capabilities
-    monkeypatch.setattr(tls_module, "call_i64_i64_ptr",
-                        lambda entry, op, address: call(
-                            op, ctypes.cast(address, ctypes.POINTER(_NativeTlsRequest))))
+    model = _real_provider_model(monkeypatch, call, capabilities)
     config = tls_module.TlsClientConfig("localhost", str(cert), alpn=None)
     context = tls_module.TlsClientContext(model.provider, config)
-    transport = HostTransport()
+    transport = _HostTransport()
     client = NativeTlsClient(context, transport=transport)
     try:
         local, remote = socket.socketpair()
@@ -694,6 +723,199 @@ def _exercise_stream_upgrade(tmp_path, monkeypatch, call, capabilities):
         client.close()
         context.close()
     assert model.provider._active_sessions == model.provider._active_contexts == 0
+
+
+class _CertificateChain:
+    """A local root, intermediate and localhost certificate, valid for one day."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.config = directory / "openssl.cnf"
+        self.config.write_text("[req]\ndistinguished_name = name\n[name]\n")
+        authority = "basicConstraints=critical,CA:TRUE"
+        self._issue("root", None, authority)
+        self._issue("intermediate", "root", authority)
+        self._issue("leaf", "intermediate", "subjectAltName=DNS:localhost")
+        self.root = directory / "root.crt"
+        self.leaf_key = directory / "leaf.key"
+        self.presented = directory / "presented.pem"
+        self.presented.write_bytes((directory / "leaf.crt").read_bytes()
+                                   + (directory / "intermediate.crt").read_bytes())
+
+    def _issue(self, name, issuer, extension):
+        signer = () if issuer is None else (
+            "-CA", self.directory / (issuer + ".crt"),
+            "-CAkey", self.directory / (issuer + ".key"))
+        _openssl("req", "-x509", "-config", self.config, "-newkey", "ec", "-pkeyopt",
+                 "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj",
+                 "/CN=pcc test " + name, "-addext", extension, *signer,
+                 "-keyout", self.directory / (name + ".key"),
+                 "-out", self.directory / (name + ".crt"))
+
+    def key_digest(self, name) -> bytes:
+        return hashlib.sha256(_openssl(
+            "pkey", "-in", self.directory / (name + ".key"),
+            "-pubout", "-outform", "DER")).digest()
+
+
+def _build_distrusting_provider(directory: Path, digest: bytes | None):
+    """Build the reviewed source, with one more distrusted key when given."""
+    package = directory / "pcc_gateway"
+    for name in ("include", "native"):
+        shutil.copytree(NATIVE_TLS_DIR.parent / name, package / name,
+                        ignore=shutil.ignore_patterns("build"))
+    if digest is not None:
+        source = package / "native" / "openssl_provider.c"
+        text = source.read_text(encoding="utf-8")
+        assert text.count(DISTRUSTED_KEYS_START) == 1
+        entry = "    {" + ", ".join(f"0x{octet:02x}" for octet in digest) + "},\n"
+        source.write_text(text.replace(
+            DISTRUSTED_KEYS_START, DISTRUSTED_KEYS_START + entry), encoding="utf-8")
+    return _build_provider(package / "native", directory)
+
+
+def _client_handshake_error(monkeypatch, call, chain) -> int:
+    """Connect the real client to a host TLS server; return its error or zero."""
+    import socket
+    import ssl
+    from concurrent.futures import ThreadPoolExecutor
+    from pcc_gateway.tls_client import NativeTlsClient, TlsClientError
+
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(chain.presented, chain.leaf_key)
+
+    def peer(sock):
+        with sock:
+            sock.settimeout(5)
+            try:
+                with server.wrap_socket(sock, server_side=True) as channel:
+                    channel.recv(1)
+            except (ssl.SSLError, ConnectionError):
+                pass  # The client's result is the one under test.
+
+    model = _real_provider_model(
+        monkeypatch, call,
+        tls_module.PCC_TLS_CLIENT_REQUIRED_CAPABILITIES
+        | tls_module.PCC_TLS_CAP_CLIENT_NO_ALPN)
+    context = tls_module.TlsClientContext(
+        model.provider,
+        tls_module.TlsClientConfig("localhost", str(chain.root), alpn=None))
+    transport = _HostTransport()
+    client = NativeTlsClient(context, transport=transport)
+    local, remote = socket.socketpair()
+    local.setblocking(False)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            finished = pool.submit(peer, remote)
+            try:
+                client.start_tls(local.detach(), transport.now_ms() + 5000)
+                error = 0
+            except TlsClientError as failure:
+                error = failure.error_code
+            finally:
+                client.close()
+            finished.result(timeout=6)
+    finally:
+        context.close()
+    return error
+
+
+def _server_accepts_client_certificate(call, chain) -> bool:
+    """Require a client certificate, through the SNI context change."""
+    import socket
+    import ssl
+    from concurrent.futures import ThreadPoolExecutor
+
+    def dispatch(operation, **fields):
+        request = _NativeTlsRequest(struct_size=160, abi_version=1, operation=operation)
+        buffers = []
+        for name, value in fields.items():
+            if isinstance(value, bytes):
+                buffers.append(ctypes.create_string_buffer(value))
+                setattr(request, name + "_len", len(value))
+                value = ctypes.cast(buffers[-1], ctypes.c_void_p)
+            setattr(request, name, value)
+        return call(operation, ctypes.byref(request)), request
+
+    peer_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    peer_context.load_verify_locations(chain.root)
+    peer_context.load_cert_chain(chain.presented, chain.leaf_key)
+    peer_context.set_alpn_protocols(["http/1.1"])
+
+    def peer(sock):
+        with sock:
+            sock.settimeout(5)
+            try:
+                with peer_context.wrap_socket(sock, server_hostname="localhost") as channel:
+                    channel.recv(1)
+            except (ssl.SSLError, ConnectionError):
+                pass  # The server's result is the one under test.
+
+    status, created = dispatch(
+        tls_module.PCC_TLS_OP_CONTEXT_CREATE, input0=str(chain.presented).encode(),
+        input1=str(chain.leaf_key).encode(), input2=b"8:http/1.1",
+        input3=str(chain.root).encode(), flags=1)
+    assert status == TLS_OK
+    context = created.primary
+    local, remote = socket.socketpair()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool, local:
+            finished = pool.submit(peer, remote)
+            local.setblocking(False)
+            status, created = dispatch(
+                tls_module.PCC_TLS_OP_CONNECTION_CREATE, primary=context,
+                secondary=_NativeTlsSecondary(integer=local.fileno()))
+            assert status == TLS_OK
+            connection = created.primary
+            name = ctypes.create_string_buffer(256)
+            selected = False
+            deadline = time.monotonic() + 5
+            try:
+                while time.monotonic() < deadline:
+                    status, _ = dispatch(
+                        tls_module.PCC_TLS_OP_HANDSHAKE, primary=connection,
+                        output0=ctypes.cast(name, ctypes.c_void_p), output0_capacity=255)
+                    if status == TLS_SELECT_SNI:
+                        selected = True
+                        status, _ = dispatch(
+                            tls_module.PCC_TLS_OP_SET_CONTEXT, primary=connection,
+                            secondary=_NativeTlsSecondary(pointer=context))
+                        assert status == TLS_OK
+                    elif status == TLS_WANT_READ:
+                        select.select([local], [], [], 1)
+                    elif status == TLS_WANT_WRITE:
+                        select.select([], [local], [], 1)
+                    else:
+                        break
+            finally:
+                dispatch(tls_module.PCC_TLS_OP_CONNECTION_FREE, primary=connection)
+                local.close()
+            finished.result(timeout=6)
+    finally:
+        dispatch(tls_module.PCC_TLS_OP_CONTEXT_FREE, primary=context)
+    assert selected and status in (TLS_OK, TLS_ERROR)
+    return status == TLS_OK
+
+
+@pytest.mark.integration
+@pytest.mark.pcc_gate(
+    env="PCC_RUN_OPENSSL_TLS_PROVIDER",
+    unavailable=(
+        None
+        if sys.platform in ("darwin", "linux")
+        else "the v1 provider build supports Darwin and Linux only"
+    ),
+)
+@pytest.mark.parametrize("distrusted", [None, "leaf", "intermediate", "root"])
+def test_a_distrusted_key_anywhere_in_the_chain_is_rejected(
+    tmp_path: Path, monkeypatch, distrusted
+) -> None:
+    chain = _CertificateChain(tmp_path)
+    digest = None if distrusted is None else chain.key_digest(distrusted)
+    call = _build_distrusting_provider(tmp_path, digest)
+    expected = 0 if distrusted is None else tls_module.TLS_ERR_CERTIFICATE
+    assert _client_handshake_error(monkeypatch, call, chain) == expected
+    assert _server_accepts_client_certificate(call, chain) is (distrusted is None)
 
 
 def test_registry_rejects_unnamed_versionless_or_unlabeled_provider() -> None:

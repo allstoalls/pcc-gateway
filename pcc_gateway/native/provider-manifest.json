@@ -77,6 +77,13 @@
     "provider-owned poll or wait",
     "provider-owned threads"
   ],
+  "distrusted_keys": {
+    "match": "SHA-256 of SubjectPublicKeyInfo, every certificate of the verified chain",
+    "applies_to": ["verified client connections", "client certificates of mTLS listeners"],
+    "entries": 8,
+    "reference": "CPython 3.15.3 Modules/_ssl/distrusted_spki.h",
+    "source_table": "pcc_tls_distrusted_keys"
+  },
   "client_boundary": {
     "status": "candidate-not-native-qualified",
     "operations": {
